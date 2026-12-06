@@ -29,4 +29,8 @@
 ## Category-zhTW: 開發工具
 
 libs\embeds.xml
+Data.lua
+FrameBudget.lua
+ProfilerFrame.lua
+Graph.lua
 AddonProfiler.lua

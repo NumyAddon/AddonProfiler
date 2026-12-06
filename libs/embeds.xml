@@ -4,4 +4,5 @@ https://raw.githubusercontent.com/Gethe/wow-ui-source/refs/heads/live/Interface/
     <Include file="CallbackHandler-1.0\CallbackHandler-1.0.xml"/>
     <Script file="LibDataBroker-1.1\LibDataBroker-1.1.lua"/>
     <Include file="LibDBIcon-1.0\lib.xml"/>
+    <Script file="LibGraph-2.0\LibGraph-2.0.lua"/>
 </Ui>

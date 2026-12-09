@@ -1125,6 +1125,8 @@ local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every
 local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
 local SELECTION_TOTAL_KEY = '\00selection\00'; -- the shown addons added up frame by frame, for exact peaks
 NAP.GRAPH_SELECTION_TOTAL_KEY = SELECTION_TOTAL_KEY;
+NAP.GRAPH_FPS_KEY = '\00fps\00';
+NAP.GRAPH_FRAME_TIME_KEY = '\00frametime\00'; -- the framerate on the CPU time graphs, as ms per frame or as plain FPS
 local NO_ADDONS = {};
 local SELECTION_TICKS_PER_STEP = 500; -- frames per step when adding up a selection, which costs a lookup per selected addon
 

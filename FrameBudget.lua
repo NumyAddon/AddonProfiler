@@ -193,7 +193,7 @@ function NAP:GetBudgetAlertName(addonName)
         return 'All addons combined';
     end
 
-    return self.addons[addonName] and self.addons[addonName].title or addonName;
+    return self:GetAddonTitle(addonName);
 end
 
 function NAP:PrintHeldBudgetAlerts()

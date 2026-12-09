@@ -16,6 +16,10 @@ local ADDON_PROFILING_DISABLED_WARNING = NAP.ADDON_PROFILING_DISABLED_WARNING;
 local FPS_TARGET_MIN = NAP.FPS_TARGET_MIN;
 local FPS_TARGET_MAX = NAP.FPS_TARGET_MAX;
 local FPS_TARGET_DEFAULT = NAP.FPS_TARGET_DEFAULT;
+local TOTAL_ADDON_METRICS_KEY = NAP.TOTAL_ADDON_METRICS_KEY;
+local GRAPH_SELECTION_TOTAL_KEY = NAP.GRAPH_SELECTION_TOTAL_KEY;
+local GRAPH_FPS_KEY = NAP.GRAPH_FPS_KEY;
+local GRAPH_FRAME_TIME_KEY = NAP.GRAPH_FRAME_TIME_KEY;
 
 --- Note: NAP:Init() is called at the end of the script body, BEFORE the addon_loaded event
 function NAP:Init()
@@ -183,6 +187,20 @@ function NAP:MakeMouseClickMarkup(button, size)
     local xOffset, yOffset = 0, 0;
 
     return ("|T%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d|t"):format(file, height, width, xOffset, yOffset, fileWidth, fileHeight, left, right, top, bottom);
+end
+
+--- @param addonName string # an addon, or the key of a total or of the graph's framerate line
+--- @return string # for an addon: the title from its TOC, or addonName if there's no metadata for it
+function NAP:GetAddonTitle(addonName)
+    if TOTAL_ADDON_METRICS_KEY == addonName then
+        return NORMAL_FONT_COLOR:WrapTextInColorCode('Addon Total');
+    elseif GRAPH_SELECTION_TOTAL_KEY == addonName then
+        return NORMAL_FONT_COLOR:WrapTextInColorCode('Selection Total');
+    elseif GRAPH_FPS_KEY == addonName or GRAPH_FRAME_TIME_KEY == addonName then
+        return NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate');
+    end
+
+    return self.addons[addonName] and self.addons[addonName].title or addonName;
 end
 
 function NAP:Print(...)
@@ -462,11 +480,8 @@ function NAP:CreateSharedSettings(rootDescription)
         end
     end
     if excludedNames[1] then
-        local function getTitle(addonName)
-            return self.addons[addonName] and self.addons[addonName].title or addonName;
-        end
         table.sort(excludedNames, function(a, b)
-            return strcmputf8i(StripHyperlinks(getTitle(a)), StripHyperlinks(getTitle(b))) < 0;
+            return strcmputf8i(StripHyperlinks(self:GetAddonTitle(a)), StripHyperlinks(self:GetAddonTitle(b))) < 0;
         end);
         local excludedMenu = rootDescription:CreateButton('Excluded Addons');
         excludedMenu:SetTitleAndTextTooltip('Excluded Addons', 'Uncheck an addon to include it in the list and the Addon Total again.');
@@ -475,7 +490,7 @@ function NAP:CreateSharedSettings(rootDescription)
             self:SetAddonExcluded(addonName, not self.db.excludedAddons[addonName]);
         end
         for _, addonName in ipairs(excludedNames) do
-            excludedMenu:CreateCheckbox(getTitle(addonName), isExcluded, toggleExcluded, addonName);
+            excludedMenu:CreateCheckbox(self:GetAddonTitle(addonName), isExcluded, toggleExcluded, addonName);
         end
         excludedMenu:CreateDivider();
         excludedMenu:CreateButton('Include All', function()

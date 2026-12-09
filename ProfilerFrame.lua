@@ -1047,7 +1047,7 @@ function NAP:InitUI()
                         if excludedAddons then
                             local titles = {}
                             for _, addonName in ipairs(excludedAddons) do
-                                t_insert(titles, NAP.addons[addonName] and NAP.addons[addonName].title or addonName)
+                                t_insert(titles, NAP:GetAddonTitle(addonName))
                             end
                             table.sort(titles, function(a, b) return strcmputf8i(StripHyperlinks(a), StripHyperlinks(b)) < 0 end)
                             GameTooltip:AddLine(" ")

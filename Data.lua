@@ -19,9 +19,7 @@ local Enum_AddOnProfilerMetric_PeakTime = Enum.AddOnProfilerMetric.PeakTime;
 
 NAP.eventFrame = CreateFrame('Frame');
 --- @type NAP_DB
-NAP.db = nil; -- set in InitDB
-
-_G.NumyAddonProfiler = NAP;
+NAP.db = nil; -- set in InitDB, defining it here makes wowluals less confused
 
 -- the metrics that can be fake reset, since they're just incremental
 local resettableMetrics = {
@@ -414,6 +412,7 @@ function NAP:PurgeOldData()
 
     if to and to > 1 then
         self:AddBucketPeaksToOpenSnapshots(to);
+        self:AddBucketsToOpenSnapshotGraphs(to);
         t_removemulti(buckets, 1, to);
     end
 end
@@ -506,6 +505,13 @@ function NAP:CHALLENGE_MODE_START()
     self.eventFrame:RegisterEvent('PLAYER_LEAVING_WORLD');
 end
 
+function NAP:PLAYER_ENTERING_WORLD()
+    if not C_ChallengeMode.IsChallengeModeActive() then return; end
+
+    -- challenge mode snapshots are closed when zoning out, so we start a new one if we zone back in to an in-progress challenge mode
+    self:CHALLENGE_MODE_START();
+end
+
 function NAP:CHALLENGE_MODE_COMPLETED()
     self.eventFrame:UnregisterEvent('PLAYER_LEAVING_WORLD');
     local snapshot = self.challengeModeSnapshots[#self.challengeModeSnapshots];
@@ -518,6 +524,7 @@ function NAP:CHALLENGE_MODE_COMPLETED()
 
     self:CloseSnapshot(snapshot.snapshot);
     self.challengeModePeakMs = nil;
+    self:BuildSnapshotGraph(snapshot.snapshot);
     if #self.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
         t_remove(self.challengeModeSnapshots, 1);
     end
@@ -535,6 +542,7 @@ function NAP:PLAYER_LEAVING_WORLD()
 
     self:CloseSnapshot(snapshot.snapshot);
     self.challengeModePeakMs = nil;
+    self:BuildSnapshotGraph(snapshot.snapshot);
     if #self.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
         t_remove(self.challengeModeSnapshots, 1);
     end
@@ -560,6 +568,7 @@ function NAP:ResetMetrics()
     self.tickNumber = 0;
     self.resetTime = GetTime();
     self:AddBucketPeaksToOpenSnapshots(#self.snapshots.buckets);
+    self:AddBucketsToOpenSnapshotGraphs(#self.snapshots.buckets);
     self.snapshots.buckets = {};
     self:InitNewBucket();
     for addonName in pairs(self.loadedAddons) do
@@ -623,6 +632,25 @@ function NAP:CloseSnapshot(snapshot)
     closedSnapshot.isComplete = true;
 end
 
+--- @type table<fun(stopAt: number): boolean, true> # work spread over frames; PLAYER_LOGOUT finishes it before the saved variables are written
+local pendingSteps = {};
+
+--- Calls step every frame until it returns true, or errors.
+--- @param msPerFrame number
+--- @param step fun(stopAt: number): boolean # callback should work until `debugprofilestop` goes past `stopAt`, and should return `true` when done
+local function spreadOverFrames(msPerFrame, step)
+    pendingSteps[step] = true;
+    local function processNext()
+        if not pendingSteps[step] then return; end -- finished on logout
+        pendingSteps[step] = nil; -- registered again below, so a step that errors isn't left behind
+        if not step(debugprofilestop() + msPerFrame) then
+            pendingSteps[step] = true;
+            RunNextFrame(processNext);
+        end
+    end
+    processNext();
+end
+
 local PEAK_SCAN_MS_PER_FRAME = 2;
 --- Reads the peaks of the snapshot's ticks that are still in the buckets, spread over frames to avoid a hitch after a long fight
 --- @param snapshot NAP_Snapshot
@@ -640,11 +668,10 @@ function NAP:AddBucketPeaksToSnapshot(snapshot)
     end
 
     local addonName;
-    local function processNext()
-        local stopAt = debugprofilestop() + PEAK_SCAN_MS_PER_FRAME;
+    spreadOverFrames(PEAK_SCAN_MS_PER_FRAME, function(stopAt)
         repeat
             addonName = next(addonNames, addonName);
-            if not addonName then return; end
+            if not addonName then return true; end
             for _, range in ipairs(tickRanges) do
                 local lastTicks = range.lastTick[addonName];
                 if lastTicks then
@@ -652,9 +679,9 @@ function NAP:AddBucketPeaksToSnapshot(snapshot)
                 end
             end
         until debugprofilestop() > stopAt;
-        RunNextFrame(processNext);
-    end
-    processNext();
+
+        return false;
+    end);
 end
 
 function NAP:GetCurrentMsSpikeMetrics()
@@ -1117,12 +1144,13 @@ end
 -- GRAPH DATA --
 ----------------
 
-local MAX_POINTS = 150; -- each line segment is a texture, and LibGraph redraws all of them at once
+local MAX_POINTS = 300; -- each line segment is a texture, and LibGraph redraws all of them at once
 local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
-local SNAPSHOT_GRAPH_ADDON_COUNT = 20;
+local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
 local SNAPSHOT_GRAPH_MS_PER_FRAME = 3; -- time spent building a snapshot graph per frame
 local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
 local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
+local REAL_TOTAL_KEY = '\00realtotal\00'; -- the total including the excluded addons, so it can be recomputed for other exclusions
 local SELECTION_TOTAL_KEY = '\00selection\00'; -- the shown addons added up frame by frame, for exact peaks
 NAP.GRAPH_SELECTION_TOTAL_KEY = SELECTION_TOTAL_KEY;
 NAP.GRAPH_FPS_KEY = '\00fps\00';
@@ -1204,14 +1232,24 @@ local function addTicksToBins(bins, bucket, fromIndex, toIndex, onlyAddons, excl
         if not onlyAddons or onlyAddons[addonName] then
             local sums, peaks = getAddonBins(bins, addonName);
             local subtract = TOTAL_ADDON_METRICS_KEY == addonName and excludedLastTicks;
+            local realSums, realPeaks;
+            if subtract then
+                realSums, realPeaks = getAddonBins(bins, REAL_TOTAL_KEY);
+            end
             for tickIndex = firstTick, lastTick do
                 local tickMs = lastTicks[tickIndex];
-                if tickMs and subtract then
+                local bin = binOfTick[tickIndex];
+                if tickMs and subtract and bin then
+                    if tickMs > 0 then
+                        realSums[bin] = (realSums[bin] or 0) + tickMs;
+                        if tickMs > (realPeaks[bin] or 0) then
+                            realPeaks[bin] = tickMs;
+                        end
+                    end
                     for _, excludedLastTick in ipairs(subtract) do
                         tickMs = tickMs - (excludedLastTick[tickIndex] or 0);
                     end
                 end
-                local bin = binOfTick[tickIndex];
                 if tickMs and tickMs > 0 and bin then
                     sums[bin] = (sums[bin] or 0) + tickMs;
                     if tickMs > (peaks[bin] or 0) then
@@ -1272,34 +1310,19 @@ end
 -- SNAPSHOT GRAPHS --
 --------------------
 
---- @return string # identifies the set of excluded loaded addons
-function NAP:GetGraphExcludedKey()
-    local excludedAddons = self:GetExcludedLoadedAddons();
-    if not excludedAddons then return ''; end
-    table.sort(excludedAddons);
-
-    return table.concat(excludedAddons, ',');
-end
-
 --- @type table<NAP_Snapshot|NAP_PartialSnapshot, NAP_GraphBins> # weak keys - garbage collector will clear it automatically when the key is deleted
 NAP.snapshotGraphs = setmetatable({}, { __mode = 'k' });
 
---- Bins the frames of a just-closed active mode snapshot, spread over frames to avoid a hitch.
---- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
-function NAP:BuildSnapshotGraph(snapshot)
-    if self.db.mode ~= MODE_ACTIVE or not snapshot.isComplete then return; end
-    local duration = snapshot.endTime - snapshot.startTime;
-    if duration <= 0 then return; end
-
-    local binSeconds = math_max(MIN_BIN_SECONDS, duration / MAX_POINTS);
-    --- @type NAP_GraphBins
-    local bins = {
+--- @param startTime number
+--- @param binSeconds number
+--- @return NAP_GraphBins
+local function newSnapshotBins(startTime, binSeconds)
+    return {
         binSeconds = binSeconds,
-        origin = snapshot.startTime,
-        minTimestamp = snapshot.startTime,
-        maxTimestamp = snapshot.endTime,
+        origin = startTime,
+        minTimestamp = startTime,
+        maxTimestamp = math.huge, -- set when the snapshot closes
         firstBin = 0,
-        lastBin = math_max(0, math_ceil(duration / binSeconds) - 1),
         frames = {},
         frameTime = {},
         intervals = {},
@@ -1308,6 +1331,83 @@ function NAP:BuildSnapshotGraph(snapshot)
         peak = {},
         isPending = true,
     };
+end
+
+--- @param values table<number, number> # bin -> value
+--- @param factor number
+--- @param keepMax boolean # false adds up the merged values
+--- @return table<number, number>
+local function mergeBins(values, factor, keepMax)
+    local merged = {};
+    for bin, value in pairs(values) do
+        local mergedBin = math_floor(bin / factor);
+        local current = merged[mergedBin];
+        if not current then
+            merged[mergedBin] = value;
+        elseif keepMax then
+            merged[mergedBin] = math_max(current, value);
+        else
+            merged[mergedBin] = current + value;
+        end
+    end
+
+    return merged;
+end
+
+--- Doubles the bin size until untilTimestamp fits in MAX_POINTS bins, merging the bins collected so far
+--- @param bins NAP_GraphBins
+--- @param untilTimestamp number
+local function fitSnapshotBins(bins, untilTimestamp)
+    local factor = 1;
+    while (untilTimestamp - bins.origin) / (bins.binSeconds * factor) > MAX_POINTS do
+        factor = factor * 2;
+    end
+    if factor == 1 then return; end
+
+    bins.binSeconds = bins.binSeconds * factor;
+    bins.frames = mergeBins(bins.frames, factor, false);
+    bins.frameTime = mergeBins(bins.frameTime, factor, false);
+    bins.intervals = mergeBins(bins.intervals, factor, false);
+    bins.maxInterval = mergeBins(bins.maxInterval, factor, true);
+    for addonName, sums in pairs(bins.sum) do
+        bins.sum[addonName] = mergeBins(sums, factor, false);
+        bins.peak[addonName] = mergeBins(bins.peak[addonName], factor, true);
+    end
+end
+
+--- Keystone dungeons outlast the frame history, so open snapshots collect the frames that are about to be discarded
+--- @param lastBucketIndex number # buckets 1 through lastBucketIndex are about to be discarded
+function NAP:AddBucketsToOpenSnapshotGraphs(lastBucketIndex)
+    local buckets = self.snapshots.buckets;
+    for _, collection in ipairs({ self.combatSnapshots, self.encounterSnapshots, self.challengeModeSnapshots }) do
+        local latest = collection[#collection];
+        local snapshot = latest and latest.snapshot;
+        if snapshot and not snapshot.isComplete then
+            local bins = self.snapshotGraphs[snapshot];
+            for bucketIndex = 1, lastBucketIndex do
+                local bucket = buckets[bucketIndex];
+                local fromIndex, toIndex = self:FindTickRange(bucket, snapshot.startTime);
+                if fromIndex then
+                    if not bins then
+                        bins = newSnapshotBins(snapshot.startTime, MIN_BIN_SECONDS);
+                        self.snapshotGraphs[snapshot] = bins;
+                    end
+                    fitSnapshotBins(bins, bucket.tickMap[toIndex]);
+                    addTicksToBins(bins, bucket, fromIndex, toIndex, nil, self:GetExcludedLoadedAddons());
+                end
+            end
+        end
+    end
+end
+
+--- Bins the frames of a just-closed snapshot, spread over frames to avoid a hitch. Frames that were discarded while it was open are already in its bins.
+--- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
+function NAP:BuildSnapshotGraph(snapshot)
+    if not snapshot.isComplete then return; end
+    local duration = snapshot.endTime - snapshot.startTime;
+    if duration <= 0 then return; end
+    local bins = self.snapshotGraphs[snapshot];
+    if not bins and self.db.mode ~= MODE_ACTIVE then return; end
 
     local tickRanges = {};
     for _, bucket in ipairs(self.snapshots.buckets) do
@@ -1316,43 +1416,59 @@ function NAP:BuildSnapshotGraph(snapshot)
             t_insert(tickRanges, { bucket = bucket, fromIndex = fromIndex, toIndex = toIndex });
         end
     end
-    if not tickRanges[1] then return; end
+    if not bins and not tickRanges[1] then return; end
 
-    local addonNames = {};
+    if bins then
+        fitSnapshotBins(bins, snapshot.endTime);
+    else
+        bins = newSnapshotBins(snapshot.startTime, math_max(MIN_BIN_SECONDS, duration / MAX_POINTS));
+        self.snapshotGraphs[snapshot] = bins;
+    end
+    -- ticks recorded later in the closing frame share its timestamp; leave them out, so a Selection Total added up later sees the same frames
+    local lastRange = tickRanges[#tickRanges];
+    bins.maxTimestamp = lastRange and lastRange.bucket.tickMap[lastRange.toIndex] or snapshot.endTime;
+    bins.lastBin = math_max(0, math_ceil(duration / bins.binSeconds) - 1);
+
+    -- every addon, so a saved graph can show any of them later
+    local addonNames = { TOTAL_ADDON_METRICS_KEY };
     for addonName, totalMs in pairs(snapshot.total or {}) do
-        if TOTAL_ADDON_METRICS_KEY ~= addonName and totalMs > 0 and not self.db.excludedAddons[addonName] then
+        if TOTAL_ADDON_METRICS_KEY ~= addonName and totalMs > 0 then
             t_insert(addonNames, addonName);
         end
     end
-    table.sort(addonNames, function(a, b) return snapshot.total[a] > snapshot.total[b]; end);
-    for index = #addonNames, SNAPSHOT_GRAPH_ADDON_COUNT + 1, -1 do
-        addonNames[index] = nil;
-    end
-    t_insert(addonNames, 1, TOTAL_ADDON_METRICS_KEY);
     local excludedAddons = self:GetExcludedLoadedAddons();
-    bins.excludedKey = self:GetGraphExcludedKey();
+    bins.excludedAddons = {};
+    for _, addonName in ipairs(excludedAddons or {}) do
+        bins.excludedAddons[addonName] = true;
+    end
 
-    self.snapshotGraphs[snapshot] = bins;
     local step = 0;
-    local function processNext()
-        local stopAt = debugprofilestop() + SNAPSHOT_GRAPH_MS_PER_FRAME;
+    spreadOverFrames(SNAPSHOT_GRAPH_MS_PER_FRAME, function(stopAt)
         repeat
             step = step + 1;
             local addonName = addonNames[step];
             if not addonName then
+                -- addons can be disabled or removed later, and the title has the version of the time
+                bins.titles = {};
+                for name in pairs(bins.sum) do
+                    if TOTAL_ADDON_METRICS_KEY ~= name and REAL_TOTAL_KEY ~= name then
+                        bins.titles[name] = self:GetAddonTitle(name);
+                    end
+                end
                 bins.isPending = false;
+                self:SaveSnapshotGraphs(); -- before the graph window, so an error there can't stop it
                 if self.GraphFrame then
                     self.GraphFrame:OnSnapshotGraphReady(snapshot);
                 end
 
-                return;
+                return true;
             end
             -- frames are counted on the first pass only
             self:AddSnapshotGraphSeries(bins, tickRanges, addonName, excludedAddons, step > 1);
         until debugprofilestop() > stopAt;
-        RunNextFrame(processNext);
-    end
-    processNext();
+
+        return false;
+    end);
 end
 
 --- One step of BuildSnapshotGraph; a method so it can be profiled
@@ -1365,6 +1481,251 @@ function NAP:AddSnapshotGraphSeries(bins, tickRanges, addonName, excludedAddons,
     local onlyAddons = { [addonName] = true };
     for _, tickRange in ipairs(tickRanges) do
         addTicksToBins(bins, tickRange.bucket, tickRange.fromIndex, tickRange.toIndex, onlyAddons, excludedAddons, skipFrameCount);
+    end
+end
+
+---------------------------
+-- SAVED SNAPSHOT GRAPHS --
+---------------------------
+
+local US_PER_MS = 1000;
+local US_PER_SECOND = 1000000;
+
+--- @param values table<number, number>? # bin -> value
+--- @param numBins number
+--- @param scale number # turns the values into whole numbers
+--- @return number[] # index 1 is bin 0; 0 for bins without a value
+local function toSavedValues(values, numBins, scale)
+    local saved = {};
+    for index = 1, numBins do
+        local value = values and values[index - 1];
+        saved[index] = value and math_floor(value * scale + 0.5) or 0;
+    end
+
+    return saved;
+end
+
+--- @param saved any # number[] from toSavedValues
+--- @param scale number
+--- @return table<number, number> # bin -> value
+local function fromSavedValues(saved, scale)
+    local values = {};
+    if type(saved) ~= 'table' then return values; end
+    for index, value in ipairs(saved) do
+        if value ~= 0 then
+            values[index - 1] = value / scale;
+        end
+    end
+
+    return values;
+end
+
+--- Encodes a finished snapshot graph into snapshot.graph, for the saved variables; spread over frames
+--- @param snapshot NAP_Snapshot
+--- @param bins NAP_GraphBins # finished snapshot bins
+function NAP:EncodeSnapshotGraph(snapshot, bins)
+    local numBins = bins.lastBin + 1;
+    -- listed now, as a new Selection Total can be added to bins.sum meanwhile; it's saved with its addons, at the end
+    local addonNames = {};
+    for addonName in pairs(bins.sum) do
+        if SELECTION_TOTAL_KEY ~= addonName then
+            t_insert(addonNames, addonName);
+        end
+    end
+    local addons = {};
+    local index = 0;
+    local serialized, savedSelectionKey;
+    local function step(stopAt)
+        if serialized then
+            local graph = C_EncodingUtil.CompressString(serialized, Enum.CompressionMethod.Deflate);
+            snapshot.graph, snapshot.graphSize = graph, #graph;
+            bins.savedSelectionKey = savedSelectionKey;
+            bins.encodeStep = nil;
+
+            return true;
+        end
+        repeat
+            index = index + 1;
+            local addonName = addonNames[index];
+            if not addonName then
+                local excludedAddons = {};
+                for name in pairs(bins.excludedAddons or {}) do
+                    t_insert(excludedAddons, name);
+                end
+                -- its frames are gone after a reload, so it can't be added up again
+                local selection;
+                local selectionAddons, selectionPeaks = bins.selection, bins.peak[SELECTION_TOTAL_KEY];
+                if selectionAddons and selectionPeaks and not bins.selectionPending then
+                    selection = { addons = selectionAddons, peak = toSavedValues(selectionPeaks, numBins, US_PER_MS) };
+                end
+                --- @type NAP_SavedSnapshotGraph
+                local saved = {
+                    format = SNAPSHOT_GRAPH_FORMAT,
+                    binSeconds = bins.binSeconds,
+                    numBins = numBins,
+                    excludedAddons = excludedAddons,
+                    titles = bins.titles or {},
+                    frames = toSavedValues(bins.frames, numBins, 1),
+                    frameTime = toSavedValues(bins.frameTime, numBins, US_PER_SECOND),
+                    intervals = toSavedValues(bins.intervals, numBins, 1),
+                    maxInterval = toSavedValues(bins.maxInterval, numBins, US_PER_SECOND),
+                    addons = addons,
+                    selection = selection,
+                };
+                serialized = C_EncodingUtil.SerializeCBOR(saved);
+                savedSelectionKey = selection and bins.selectionKey or nil;
+
+                return false; -- compressed on the next frame, each takes a few ms
+            end
+            local sums = toSavedValues(bins.sum[addonName], numBins, US_PER_MS);
+            local peaks = toSavedValues(bins.peak[addonName], numBins, US_PER_MS);
+            -- idle addons get a series too, while a keystone is open
+            if math_max(unpack(sums)) > 0 or math_max(unpack(peaks)) > 0 then
+                addons[addonName] = { sum = sums, peak = peaks };
+            end
+        until debugprofilestop() > stopAt;
+
+        return false;
+    end
+    bins.encodeStep = step;
+    spreadOverFrames(SNAPSHOT_GRAPH_MS_PER_FRAME, step);
+end
+
+--- @param snapshot NAP_Snapshot
+--- @return NAP_GraphBins? # nil if the saved graph can't be read
+local function deserializeSnapshotGraph(snapshot)
+    local ok, serialized = pcall(C_EncodingUtil.DecompressString, snapshot.graph, Enum.CompressionMethod.Deflate);
+    if not ok or type(serialized) ~= 'string' then return nil; end
+    local saved;
+    ok, saved = pcall(C_EncodingUtil.DeserializeCBOR, serialized);
+    if not ok or type(saved) ~= 'table' or saved.format ~= SNAPSHOT_GRAPH_FORMAT
+        or type(saved.binSeconds) ~= 'number' or type(saved.numBins) ~= 'number' or type(saved.addons) ~= 'table'
+    then
+        return nil;
+    end
+    --- @cast saved NAP_SavedSnapshotGraph
+
+    local bins = newSnapshotBins(snapshot.startTime, saved.binSeconds);
+    bins.maxTimestamp = snapshot.endTime;
+    bins.lastBin = saved.numBins - 1;
+    bins.excludedAddons = {};
+    if type(saved.excludedAddons) == 'table' then
+        for _, addonName in ipairs(saved.excludedAddons) do
+            bins.excludedAddons[addonName] = true;
+        end
+    end
+    bins.titles = type(saved.titles) == 'table' and saved.titles or {};
+    bins.frames = fromSavedValues(saved.frames, 1);
+    bins.frameTime = fromSavedValues(saved.frameTime, US_PER_SECOND);
+    bins.intervals = fromSavedValues(saved.intervals, 1);
+    bins.maxInterval = fromSavedValues(saved.maxInterval, US_PER_SECOND);
+    for addonName, series in pairs(saved.addons) do
+        if type(series) == 'table' then
+            bins.sum[addonName] = fromSavedValues(series.sum, US_PER_MS);
+            bins.peak[addonName] = fromSavedValues(series.peak, US_PER_MS);
+        end
+    end
+    local selection = saved.selection;
+    if type(selection) == 'table' and type(selection.addons) == 'table' then
+        bins.selection = selection.addons;
+        bins.selectionKey = NAP:GetGraphSelectionKey(selection.addons);
+        bins.peak[SELECTION_TOTAL_KEY] = fromSavedValues(selection.peak, US_PER_MS); -- its sums are added up from the addons
+    end
+    bins.savedSelectionKey = bins.selectionKey;
+    -- the frames in memory are from this session, and timestamps restart after a reboot; only the saved Selection Total is used
+    bins.selectionUnavailable = true;
+    bins.isPending = false;
+
+    return bins;
+end
+
+--- Whether the snapshot has a finished graph; doesn't read a saved one yet
+--- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
+--- @return boolean
+function NAP:HasSnapshotGraph(snapshot)
+    local bins = self.snapshotGraphs[snapshot];
+    if bins then return not bins.isPending; end
+
+    return snapshot.graph ~= nil;
+end
+
+--- The graph of a snapshot: built this session, or read from the saved variables
+--- @param snapshot NAP_Snapshot|NAP_PartialSnapshot|nil
+--- @return NAP_GraphBins? # nil if there is none; check isPending before showing it
+function NAP:GetSnapshotGraph(snapshot)
+    if not snapshot then return nil; end
+    local bins = self.snapshotGraphs[snapshot];
+    if bins or not snapshot.graph then return bins; end
+    --- @cast snapshot NAP_Snapshot
+
+    bins = deserializeSnapshotGraph(snapshot);
+    if bins then
+        self.snapshotGraphs[snapshot] = bins;
+    else
+        -- unreadable, don't try again
+        snapshot.graph = nil;
+        snapshot.graphSize = nil;
+    end
+
+    return bins;
+end
+
+--- Starts encoding the finished graphs of the persisted snapshots that aren't saved yet, or whose saved Selection Total is out of date.
+--- Called once a graph or a Selection Total is finished, so little is left for logout.
+function NAP:SaveSnapshotGraphs()
+    if not self.db.persistGraphData then return; end
+    local collections = {};
+    if self.db.persistEncounterSnapshots then t_insert(collections, self.encounterSnapshots); end
+    if self.db.persistChallengeModeSnapshots then t_insert(collections, self.challengeModeSnapshots); end
+    for _, collection in ipairs(collections) do
+        for _, entry in ipairs(collection) do
+            local snapshot = entry.snapshot;
+            local bins = self.snapshotGraphs[snapshot];
+            -- a Selection Total that is still being added up is saved once it's done; until then, the saved one stays
+            if snapshot.isComplete and bins and not bins.isPending and not (bins.encodeStep and pendingSteps[bins.encodeStep])
+                and (not snapshot.graph or not bins.selectionPending and bins.savedSelectionKey ~= bins.selectionKey)
+            then
+                --- @cast snapshot NAP_Snapshot
+                self:EncodeSnapshotGraph(snapshot, bins);
+            end
+        end
+    end
+end
+
+--- Finishes the work spread over frames; finishing a step can start another, e.g. a finished graph is encoded next
+function NAP:FinishPendingSteps()
+    local step = next(pendingSteps);
+    while step do
+        pendingSteps[step] = nil;
+        local ok, result;
+        repeat -- a step can stop early regardless of its time
+            ok, result = pcall(step, math.huge);
+        until not ok or result;
+        if not ok then
+            geterrorhandler()(result);
+        end
+        step = next(pendingSteps);
+    end
+end
+
+function NAP:PLAYER_LOGOUT()
+    -- the saved variables are written right after this; a fight still going on is dropped rather than finished
+    for _, collection in ipairs({ self.encounterSnapshots, self.challengeModeSnapshots }) do
+        for index = #collection, 1, -1 do
+            if not collection[index].snapshot.isComplete then
+                t_remove(collection, index);
+            end
+        end
+    end
+    self:FinishPendingSteps();
+    self:SaveSnapshotGraphs(); -- graphs that weren't encoded, e.g. persisted after the fight
+    self:FinishPendingSteps();
+    if not self.db.persistGraphData then -- also the ones saved before it was turned off
+        for _, collection in pairs({ self.encounterSnapshots, self.challengeModeSnapshots }) do
+            for _, entry in pairs(collection) do
+                entry.snapshot.graph, entry.snapshot.graphSize = nil, nil;
+            end
+        end
     end
 end
 
@@ -1507,7 +1868,7 @@ function NAP:GetGraphAddonUsage(bins, firstBin, lastBin)
     local usage = {};
     if not bins then return usage; end
     for addonName, sums in pairs(bins.sum) do
-        if TOTAL_ADDON_METRICS_KEY ~= addonName and SELECTION_TOTAL_KEY ~= addonName and not self.db.excludedAddons[addonName] then
+        if TOTAL_ADDON_METRICS_KEY ~= addonName and SELECTION_TOTAL_KEY ~= addonName and REAL_TOTAL_KEY ~= addonName and not self.db.excludedAddons[addonName] then
             local addonUsage = 0;
             for bin = firstBin, lastBin do
                 addonUsage = addonUsage + (sums[bin] or 0);
@@ -1563,17 +1924,17 @@ function NAP:BuildGraphSelection(bins, startTime, endTime, selection, onDone)
     bins.sum[SELECTION_TOTAL_KEY], bins.peak[SELECTION_TOTAL_KEY] = {}, {};
     -- a fight is usually a single bucket, so ranges are split up too
     local rangeIndex, nextTick = 1, nil;
-    local function processNext()
-        if bins.selectionJob ~= job then return; end -- a newer selection replaced this one
-        local stopAt = debugprofilestop() + SNAPSHOT_GRAPH_MS_PER_FRAME;
+    spreadOverFrames(SNAPSHOT_GRAPH_MS_PER_FRAME, function(stopAt)
+        if bins.selectionJob ~= job then return true; end -- a newer selection replaced this one
         repeat
             local tickRange = tickRanges[rangeIndex];
             if not tickRange then
                 bins.selectionPending = false;
                 bins.selectionJob = nil;
+                self:SaveSnapshotGraphs(); -- a persisted graph is encoded again, with this Selection Total
                 onDone();
 
-                return;
+                return true;
             end
             local fromIndex = nextTick or tickRange.fromIndex;
             local toIndex = math_min(tickRange.toIndex, fromIndex + SELECTION_TICKS_PER_STEP - 1);
@@ -1584,9 +1945,61 @@ function NAP:BuildGraphSelection(bins, startTime, endTime, selection, onDone)
                 nextTick = toIndex + 1;
             end
         until debugprofilestop() > stopAt;
-        RunNextFrame(processNext);
-    end
-    processNext();
+
+        return false;
+    end);
 
     return true;
+end
+
+--- The Addon Total without the addons that are excluded now. Live bins are rebuilt when that changes; snapshot bins keep the total
+--- for the exclusions at the time, and the real total, to recompute it.
+--- @param bins NAP_GraphBins
+--- @param firstBin number
+--- @param lastBin number
+--- @return table<number, number> sums # bin -> ms
+--- @return table<number, number> peaks # bin -> ms
+--- @return boolean isEstimated # the exclusions changed, so the peaks are estimates
+function NAP:GetGraphAddonTotal(bins, firstBin, lastBin)
+    local builtExcluded = bins.excludedAddons;
+    local sums, peaks = bins.sum[TOTAL_ADDON_METRICS_KEY] or {}, bins.peak[TOTAL_ADDON_METRICS_KEY] or {};
+    if not builtExcluded then return sums, peaks, false; end
+
+    -- an excluded addon without data in these bins doesn't change the total
+    local excludedAddons = self.db.excludedAddons;
+    local matches = true;
+    for addonName in pairs(excludedAddons) do
+        if bins.sum[addonName] and not builtExcluded[addonName] then matches = false; end
+    end
+    for addonName in pairs(builtExcluded) do
+        if bins.sum[addonName] and not excludedAddons[addonName] then matches = false; end
+    end
+    if matches then return sums, peaks, false; end
+
+    local realSums, realPeaks = bins.sum[REAL_TOTAL_KEY] or {}, bins.peak[REAL_TOTAL_KEY] or {};
+    local newSums, newPeaks = {}, {};
+    for bin = firstBin, lastBin do
+        -- the frames of a bin without a real total had nothing excluded when they were added, e.g. early in a keystone dungeon
+        local realSum = realSums[bin] or sums[bin];
+        if realSum then
+            local sum, peak = realSum, realPeaks[bin] or peaks[bin] or 0;
+            local highestAddonPeak = 0;
+            for addonName, addonSums in pairs(bins.sum) do
+                if TOTAL_ADDON_METRICS_KEY ~= addonName and REAL_TOTAL_KEY ~= addonName and SELECTION_TOTAL_KEY ~= addonName then
+                    local addonPeak = bins.peak[addonName][bin] or 0;
+                    if excludedAddons[addonName] then
+                        sum = sum - (addonSums[bin] or 0);
+                        peak = peak - addonPeak;
+                    elseif addonPeak > highestAddonPeak then
+                        highestAddonPeak = addonPeak;
+                    end
+                end
+            end
+            -- the real peak's frame minus each excluded addon's own peak is a lower bound, and so is any remaining addon's peak
+            newSums[bin] = math_max(0, sum);
+            newPeaks[bin] = math_max(peak, highestAddonPeak);
+        end
+    end
+
+    return newSums, newPeaks, true;
 end

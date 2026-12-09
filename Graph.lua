@@ -37,8 +37,11 @@ local RANGE_TYPE_TIME = 'time';
 local RANGE_TYPE_SNAPSHOT = 'snapshot';
 local RANGE_GROUP_TIME = 'time';
 local RANGE_GROUP_ENCOUNTER = 'encounter';
+local RANGE_GROUP_KEYSTONE = 'keystone';
 local RANGE_GROUP_COMBAT = 'combat';
 local LAST_ENCOUNTER = 'Last Encounter'; -- follows the newest encounter
+local LAST_KEYSTONE = 'Last Keystone Dungeon'; -- follows the newest keystone dungeon
+local PERSISTED_SNAPSHOT_MARKUP = CreateSimpleTextureMarkup(6718291, 16);
 
 local FPS_SERIES_KEY = NAP.GRAPH_FPS_KEY;
 local FRAME_TIME_SERIES_KEY = NAP.GRAPH_FRAME_TIME_KEY;
@@ -97,8 +100,8 @@ local SELECTION_TOTAL_COLOR = { 1, 0.82, 0.5, 1 };
 local DIMMED_ALPHA = 0.2; -- the other lines, while a legend entry is hovered
 local WARNING_MARKUP = CreateSimpleTextureMarkup('Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew', 14, 14);
 local MANY_LINES_WARNING = ('More than %d addons make each redraw slower.'):format(MAX_SERIES);
-local SELECTION_PENDING_NOTE = 'The peaks of the Selection Total are being added up frame by frame. Until then, they\'re an upper bound: the peaks of the shown addons added up, at most the Addon Total\'s peak.';
-local SELECTION_ESTIMATE_NOTE = 'The frames of this fight are no longer in memory, so the peaks of the Selection Total are an upper bound: the peaks of the shown addons added up, at most the Addon Total\'s peak.';
+local SELECTION_PENDING_NOTE = 'The peaks of the Selection Total are being added up frame by frame. Until then, they\'re an estimate.';
+local SELECTION_ESTIMATE_NOTE = 'The frames of this fight are no longer in memory, so the peaks of the Selection Total are an estimate.';
 
 local X_GRID_STEPS = { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800 };
 
@@ -154,6 +157,8 @@ local state = {
     rangeGroup = RANGE_GROUP_TIME, -- the picked group in the range dropdown; the time range is NAP.db.graphTimeRange
     --- @type NAP_Snapshot? # the picked encounter; nil for "Last Encounter"
     encounterPick = nil,
+    --- @type NAP_Snapshot? # the picked keystone dungeon; nil for "Last Keystone Dungeon"
+    keystonePick = nil,
     --- @type NAP_GraphBins? # live bins, built incrementally from the buckets
     live = nil,
     --- @type string[] # addons picked by "Automatic"
@@ -193,17 +198,28 @@ end
 --- @param encounterData NAP_EncounterSnapshot
 --- @return string
 local function formatEncounter(index, encounterData)
-    return ('%d - %s (%s)'):format(index, encounterData.name, encounterData.kill and 'Kill' or 'Wipe');
+    local label = ('%d - %s (%s)'):format(index, encounterData.name, encounterData.kill and 'Kill' or 'Wipe');
+
+    return encounterData.isCurrentSession and label or PERSISTED_SNAPSHOT_MARKUP .. ' ' .. label;
 end
 
+--- @param keyData NAP_ChallengeModeSnapshot
+--- @return string
+local function formatKeystone(index, keyData)
+    local label = ('%d - %s +%d (%s)'):format(index, keyData.mapName or 'unknown', keyData.level or 0, keyData.completed and 'Completed' or 'Exited');
+
+    return keyData.isCurrentSession and label or PERSISTED_SNAPSHOT_MARKUP .. ' ' .. label;
+end
+
+--- @param collection NAP_EncounterSnapshot[]|NAP_ChallengeModeSnapshot[]
+--- @param format fun(index: number, data: table): string
 --- @param pick NAP_Snapshot? # nil for the newest
---- @return NAP_Snapshot? snapshot # an encounter with a finished graph
+--- @return NAP_Snapshot? snapshot # one with a finished graph
 --- @return string? label
-local function findEncounter(pick)
-    for index, encounterData in ipairs_reverse(NAP.encounterSnapshots) do
-        local graph = NAP.snapshotGraphs[encounterData.snapshot];
-        if graph and not graph.isPending and (pick == nil or pick == encounterData.snapshot) then
-            return encounterData.snapshot, formatEncounter(index, encounterData);
+local function findSnapshot(collection, format, pick)
+    for index, data in ipairs_reverse(collection) do
+        if NAP:HasSnapshotGraph(data.snapshot) and (pick == nil or pick == data.snapshot) then
+            return data.snapshot, format(index, data);
         end
     end
 end
@@ -211,8 +227,7 @@ end
 --- @return NAP_Snapshot? # the newest combat with a finished graph
 local function findLatestCombat()
     for _, combatData in ipairs_reverse(NAP.combatSnapshots) do
-        local graph = NAP.snapshotGraphs[combatData.snapshot];
-        if graph and not graph.isPending then
+        if NAP:HasSnapshotGraph(combatData.snapshot) then
             return combatData.snapshot;
         end
     end
@@ -298,6 +313,7 @@ function NAP:InitGraphFrame()
     graphFrame:SetTitle('|cffe03d02Numy:|r Addon Profiler: Graph');
     graphFrame.Inset:SetPoint('TOPLEFT', 8, -60);
     graphFrame.Inset:SetPoint('BOTTOMRIGHT', -4, 26);
+    graphFrame.Inset.Bg:SetColorTexture(0.0627, 0.0627, 0.0627, 1);
 
     local titleBar = CreateFrame('Frame', nil, graphFrame, 'PanelDragBarTemplate');
     graphFrame.TitleBar = titleBar;
@@ -536,14 +552,17 @@ function NAP:InitGraphFrame()
 
     local messageText = graphFrame.Inset:CreateFontString(nil, 'OVERLAY', 'GameFontHighlightLarge');
     graphFrame.MessageText = messageText;
-    messageText:SetPoint('CENTER', plot, 'CENTER', 0, 10);
-    messageText:SetWidth(400);
-    messageText:Hide();
+    do
+        messageText:SetPoint('CENTER', plot, 'CENTER', 0, 10);
+        messageText:SetWidth(400);
+        messageText:Hide();
+    end
 
     local activeModeButton = CreateFrame('Button', nil, graphFrame.Inset, 'UIPanelButtonTemplate');
     graphFrame.ActiveModeButton = activeModeButton;
     do
         activeModeButton:SetText('Switch to Active Mode');
+        activeModeButton:SetFrameLevel(plot:GetFrameLevel() + 15);
         activeModeButton:SetWidth(180);
         activeModeButton:SetPoint('TOP', messageText, 'BOTTOM', 0, -10);
         activeModeButton:SetScript('OnClick', function()
@@ -560,6 +579,10 @@ function NAP:InitGraphFrame()
     do
         legend:SetPoint('TOPLEFT', plot, 'TOPRIGHT', 8, 0);
         legend:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -4, 20);
+        local background = graphFrame.Inset:CreateTexture(nil, 'BACKGROUND', nil, -4); -- on the inset, so its border draws over it
+        background:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPRIGHT', -LEGEND_WIDTH + 8, 0);
+        background:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', 0, 0);
+        background:SetColorTexture(0.0275, 0.0275, 0.0275, 1);
         local scrollBox = CreateFrame('Frame', nil, legend, 'WowScrollBoxList');
         legend.ScrollBox = scrollBox;
         local scrollBar = CreateFrame('EventFrame', nil, legend, 'MinimalScrollBar');
@@ -583,9 +606,9 @@ function NAP:InitGraphFrame()
         ScrollUtil.AddManagedScrollBarVisibilityBehavior(scrollBox, scrollBar, anchorsWithBar, anchorsWithoutBar);
     end
 
-    do -- hover
-        local hover = CreateFrame('Frame', nil, graphFrame.Inset);
-        graphFrame.Hover = hover;
+    local hover = CreateFrame('Frame', nil, graphFrame.Inset);
+    graphFrame.Hover = hover;
+    do
         hover:SetAllPoints(plot);
         hover:SetFrameLevel(plot:GetFrameLevel() + 5);
         hover:SetMouseMotionEnabled(true);
@@ -652,13 +675,25 @@ function NAP:InitGraphFrame()
         local function isEncounterSelected(snapshot)
             if not snapshot then return state.encounterPick == nil; end
 
-            return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == findEncounter(nil));
+            return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == findSnapshot(self.encounterSnapshots, formatEncounter, nil));
         end
         --- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
         local function selectEncounter(snapshot)
             state.encounterPick = snapshot or nil;
 
             return selectGroup(RANGE_GROUP_ENCOUNTER);
+        end
+        --- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
+        local function isKeystoneSelected(snapshot)
+            if not snapshot then return state.keystonePick == nil; end
+
+            return state.keystonePick == snapshot or (state.keystonePick == nil and snapshot == findSnapshot(self.challengeModeSnapshots, formatKeystone, nil));
+        end
+        --- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
+        local function selectKeystone(snapshot)
+            state.keystonePick = snapshot or nil;
+
+            return selectGroup(RANGE_GROUP_KEYSTONE);
         end
 
         --- @param rootDescription RootMenuDescriptionProxy
@@ -671,18 +706,30 @@ function NAP:InitGraphFrame()
             end
 
             local encounters = rootDescription:CreateRadio('Encounters', isGroupSelected, selectGroup, RANGE_GROUP_ENCOUNTER);
-            encounters:SetTitleAndTextTooltip('Encounters', 'Boss encounters recorded in Active Mode during this session. Graphs are not saved between sessions.');
-            local hasEncounter = findEncounter(nil) ~= nil;
+            encounters:SetTitleAndTextTooltip('Encounters', 'Boss encounters recorded in Active Mode. Graphs are saved between sessions while Persist Encounter Snapshots is enabled.');
+            local hasEncounter = findSnapshot(self.encounterSnapshots, formatEncounter, nil) ~= nil;
             if hasEncounter then
                 encounters:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, false);
             end
             for index, encounterData in ipairs_reverse(self.encounterSnapshots) do
-                local graph = self.snapshotGraphs[encounterData.snapshot];
-                if graph and not graph.isPending then
+                if self:HasSnapshotGraph(encounterData.snapshot) then
                     encounters:CreateRadio(formatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData.snapshot);
                 end
             end
             encounters:SetEnabled(hasEncounter);
+
+            local keystones = rootDescription:CreateRadio('Keystone Dungeons', isGroupSelected, selectGroup, RANGE_GROUP_KEYSTONE);
+            keystones:SetTitleAndTextTooltip('Keystone Dungeons', 'Keystone dungeons recorded in Active Mode. Graphs are saved between sessions while Persist Keystone Dungeon Snapshots is enabled.');
+            local hasKeystone = findSnapshot(self.challengeModeSnapshots, formatKeystone, nil) ~= nil;
+            if hasKeystone then
+                keystones:CreateRadio(LAST_KEYSTONE, isKeystoneSelected, selectKeystone, false);
+            end
+            for index, keyData in ipairs_reverse(self.challengeModeSnapshots) do
+                if self:HasSnapshotGraph(keyData.snapshot) then
+                    keystones:CreateRadio(formatKeystone(index, keyData), isKeystoneSelected, selectKeystone, keyData.snapshot);
+                end
+            end
+            keystones:SetEnabled(hasKeystone);
 
             local combat = findLatestCombat();
             local lastCombat = rootDescription:CreateRadio(formatLastCombat(combat), isGroupSelected, selectGroup, RANGE_GROUP_COMBAT);
@@ -783,6 +830,7 @@ function NAP:InitGraphFrame()
             unpinAll:SetEnabled(function() return next(self.db.graphAddons) ~= nil; end);
 
             local usage = graphFrame:GetAddonUsage();
+            local bins = graphFrame:GetBinsAndRange();
             local addonNames = {};
             for addonName in pairs(usage) do
                 t_insert(addonNames, addonName);
@@ -794,7 +842,7 @@ function NAP:InitGraphFrame()
             end);
             local shownAddons = state.rendered and state.rendered.addonKeys or {};
             for _, addonName in ipairs(addonNames) do
-                local title = NAP:GetAddonTitle(addonName);
+                local title = NAP:GetAddonTitle(addonName, bins and bins.titles);
                 local checkbox = rootDescription:CreateCheckbox(title, isAddonSelected, toggleAddon, addonName);
                 checkbox:SetTooltip(function(tooltip)
                     GameTooltip_SetTitle(tooltip, title);
@@ -920,16 +968,19 @@ function graphFrame:UpdateHover()
         elseif FRAME_TIME_SERIES_KEY == series.key then
             local seconds, intervalCount = bins.frameTime[bin], bins.intervals[bin];
             if seconds and intervalCount and seconds > 0 then
-                valueText = ('%.1f / %.1f ms (%.0f FPS)'):format(
+                valueText = ('%.1f / %.1f ms (%.0f / %.0f FPS)'):format(
                     seconds * 1000 / intervalCount,
                     (bins.maxInterval[bin] or 0) * 1000,
-                    intervalCount / seconds
+                    intervalCount / seconds,
+                    1 / bins.maxInterval[bin]
                 );
             end
         elseif frameCount then
             local sums, peaks = bins.sum[series.key], bins.peak[series.key];
             if SELECTION_TOTAL_KEY == series.key then
                 sums, peaks = rendered.selectionSums, rendered.selectionPeaks;
+            elseif TOTAL_KEY == series.key then
+                sums, peaks = rendered.totalSums, rendered.totalPeaks;
             end
             local isEstimate = SELECTION_TOTAL_KEY == series.key and rendered.selectionPeaksAreEstimate;
             valueText = (isEstimate and '%.3f / up to %.3f ms' or '%.3f / %.3f ms'):format(
@@ -964,7 +1015,7 @@ end
 --- @return number lastBin
 function graphFrame:GetBinsAndRange()
     if state.range.type == RANGE_TYPE_SNAPSHOT then
-        local bins = state.range.snapshot and NAP.snapshotGraphs[state.range.snapshot];
+        local bins = NAP:GetSnapshotGraph(state.range.snapshot);
         if not bins or bins.isPending then return nil, 0, 0; end
 
         return bins, bins.firstBin or 0, bins.lastBin or 0;
@@ -976,16 +1027,20 @@ function graphFrame:GetBinsAndRange()
     return bins, lastBin - bins.numBins + 1, lastBin;
 end
 
---- Shows the range picked in the range dropdown; "Last Encounter" and "Last Combat" move on to newer fights.
+--- Shows the range picked in the range dropdown; "Last Encounter", "Last Keystone Dungeon" and "Last Combat" move on to newer fights.
 function graphFrame:ApplyRange()
     local range;
-    if state.rangeGroup == RANGE_GROUP_ENCOUNTER then
+    if state.rangeGroup == RANGE_GROUP_ENCOUNTER or state.rangeGroup == RANGE_GROUP_KEYSTONE then
+        local isEncounter = state.rangeGroup == RANGE_GROUP_ENCOUNTER;
+        local collection = isEncounter and NAP.encounterSnapshots or NAP.challengeModeSnapshots;
+        local format = isEncounter and formatEncounter or formatKeystone;
+        local pick = isEncounter and state.encounterPick or state.keystonePick;
         local snapshot, label;
-        if state.encounterPick then
-            snapshot, label = findEncounter(state.encounterPick);
+        if pick then
+            snapshot, label = findSnapshot(collection, format, pick);
         end
         if not snapshot then
-            snapshot, label = findEncounter(nil), LAST_ENCOUNTER;
+            snapshot, label = findSnapshot(collection, format, nil), isEncounter and LAST_ENCOUNTER or LAST_KEYSTONE;
         end
         range = { type = RANGE_TYPE_SNAPSHOT, snapshot = snapshot, snapshotLabel = label };
     elseif state.rangeGroup == RANGE_GROUP_COMBAT then
@@ -1185,11 +1240,12 @@ function graphFrame:Redraw(force)
     end
     local colors = assignColors(keys);
 
+    local totalSums, totalPeaks, isTotalEstimated = NAP:GetGraphAddonTotal(bins, firstBin, lastBin);
+
     -- the Selection Total: the shown addons added up; their peaks only add up to an upper bound
     local selectionSums, selectionPeaks, selectionNote, selectionPeaksAreEstimate;
     if showSelectionTotal then
         selectionSums, selectionPeaks = {}, {};
-        local totalPeaks = bins.peak[TOTAL_KEY] or {};
         for bin = firstBin, lastBin do
             local sum, peak = 0, 0;
             for _, addonName in ipairs(addonKeys) do
@@ -1199,7 +1255,8 @@ function graphFrame:Redraw(force)
             end
             if sum > 0 then
                 selectionSums[bin] = sum;
-                selectionPeaks[bin] = math_min(peak, totalPeaks[bin] or peak);
+                -- an estimated Addon Total peak is a lower bound, so it can't cap this upper bound
+                selectionPeaks[bin] = isTotalEstimated and peak or math_min(peak, totalPeaks[bin] or peak);
             end
         end
         local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
@@ -1216,7 +1273,6 @@ function graphFrame:Redraw(force)
     end
 
     local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
-    local totalSums = bins.sum[TOTAL_KEY] or {};
     local maxValue = 0;
     local isFramerateCoupled = NAP.db.graphFramerateMode ~= FRAMERATE_MODE_SEPARATE;
     local maxFps = 0;
@@ -1225,6 +1281,8 @@ function graphFrame:Redraw(force)
         local sums, peaks;
         if SELECTION_TOTAL_KEY == key then
             sums, peaks = selectionSums, selectionPeaks;
+        elseif TOTAL_KEY == key then
+            sums, peaks = totalSums, totalPeaks;
         else
             sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
         end
@@ -1267,7 +1325,7 @@ function graphFrame:Redraw(force)
                 maxValue = value;
             end
         end
-        t_insert(series, { key = key, title = NAP:GetAddonTitle(key), color = colors[key], values = values });
+        t_insert(series, { key = key, title = NAP:GetAddonTitle(key, bins.titles), color = colors[key], values = values });
     end
 
     -- the frame budget, or the FPS target; the FPS target is always kept in view
@@ -1380,7 +1438,9 @@ function graphFrame:Redraw(force)
         xMax = xMax,
         timeText = timeText,
         budgetText = budgetValue and ('%s: %.1f %s'):format(budgetTitle, budgetValue, typeInfo.unit) or nil,
-        note = not isLive and bins.excludedKey ~= NAP:GetGraphExcludedKey() and 'The Addon Total of this graph still uses the addons that were excluded when the fight ended.' or nil,
+        totalSums = totalSums,
+        totalPeaks = totalPeaks,
+        note = isTotalEstimated and tContains(keys, TOTAL_KEY) and 'The excluded addons changed after this fight, so the peaks of the Addon Total are estimates.' or nil,
         lines = lines,
         drawnKeys = drawnKeys,
         addonKeys = addonKeys,
@@ -1389,7 +1449,7 @@ function graphFrame:Redraw(force)
         selectionNote = selectionNote,
         selectionPeaksAreEstimate = selectionPeaksAreEstimate,
     };
-    self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal));
+    self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, bins.titles));
     self:DrawLines();
     self.Hover.hoveredBin = nil;
 end
@@ -1462,7 +1522,8 @@ end
 --- @param selectionNote string?
 --- @return NAP_GraphLegendEntry[]
 --- @param hasSelectionTotal boolean # false when every addon is shown, or none
-function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal)
+--- @param titles table<string, string>? # the titles kept with a snapshot graph
+function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, titles)
     local graphType = NAP.db.graphType;
     local colorOf = {};
     for _, entry in ipairs(series) do
@@ -1494,7 +1555,7 @@ function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, sele
     local isShownAddon = {};
     for _, addonName in ipairs(addonKeys) do
         isShownAddon[addonName] = true;
-        addEntry(addonName, NAP:GetAddonTitle(addonName), colorOf[addonName], true, true);
+        addEntry(addonName, NAP:GetAddonTitle(addonName, titles), colorOf[addonName], true, true);
     end
     local others = {};
     for addonName in pairs(usage) do
@@ -1508,7 +1569,7 @@ function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, sele
         return a < b;
     end);
     for _, addonName in ipairs(others) do
-        addEntry(addonName, NAP:GetAddonTitle(addonName), nil, false, true);
+        addEntry(addonName, NAP:GetAddonTitle(addonName, titles), nil, false, true);
     end
 
     return entries;
@@ -1635,7 +1696,8 @@ function graphFrame:OnLegendEntryEnter(button)
 
     GameTooltip:SetOwner(button, 'ANCHOR_LEFT');
     GameTooltip:AddLine(entry.title);
-    if entry.isAddon and NAP.addons[entry.key] then
+    local titles = state.rendered and state.rendered.bins.titles;
+    if entry.isAddon and (NAP.addons[entry.key] or titles and titles[entry.key]) then
         GameTooltip:AddLine(entry.key, 1, 1, 1);
     end
     if entry.isShown and entry.warning then

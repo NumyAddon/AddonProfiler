@@ -620,38 +620,6 @@ function NAP:InitUI()
                 rootDescription:CreateTitle(INTERFACE_OPTIONS);
                 self:CreateCloseOnEscMenu(rootDescription, 'closeOnEsc');
 
-                local characterKey = UnitName('player') .. '-' .. GetRealmName();
-                do
-                    local function isSelected() return self.db.persistEncounterSnapshots end
-                    local function setSelected()
-                        self.db.persistEncounterSnapshots = not self.db.persistEncounterSnapshots;
-                        if self.db.persistEncounterSnapshots then
-                            self.db.persistedEncounterSnapshots[characterKey] = self.encounterSnapshots;
-                        else
-                            self.db.persistedEncounterSnapshots[characterKey] = nil;
-                        end
-
-                        return MenuResponse.Refresh;
-                    end
-                    local persistEncounters = rootDescription:CreateCheckbox("Persist Encounter Snapshots", isSelected, setSelected);
-                    persistEncounters:SetTitleAndTextTooltip("Persist Encounter Snapshots", "Whether to save snapshots in SavedVariables, the data is saved per character.");
-                end
-                do
-                    local function isSelected() return self.db.persistChallengeModeSnapshots end
-                    local function setSelected()
-                        self.db.persistChallengeModeSnapshots = not self.db.persistChallengeModeSnapshots;
-                        if self.db.persistChallengeModeSnapshots then
-                            self.db.persistedChallengeModeSnapshots[characterKey] = self.challengeModeSnapshots;
-                        else
-                            self.db.persistedChallengeModeSnapshots[characterKey] = nil;
-                        end
-
-                        return MenuResponse.Refresh;
-                    end
-                    local persistChallengeModes = rootDescription:CreateCheckbox("Persist Keystone Dungeon Snapshots", isSelected, setSelected);
-                    persistChallengeModes:SetTitleAndTextTooltip("Persist Keystone Dungeon Snapshots", "Whether to save snapshots in SavedVariables, the data is saved per character.");
-                end
-
                 if not BlizzMoveAPI then
                     local resetScale = rootDescription:CreateButton("Reset Scale", function() display:SetScale(1); end);
                     resetScale:SetTitleAndTextTooltip("Reset Scale", "Reset the window scale. You can change the scale with CTRL + SCROLL");

@@ -55,6 +55,8 @@
 --- @field bossAvg table<string, number> # addonName -> ms
 --- @field recentAvg table<string, number> # addonName -> ms
 --- @field peakTime table<string, number> # addonName -> ms
+--- @field graph string? # NAP_SavedSnapshotGraph as Deflate-compressed CBOR; set once the graph is finished, for persisted snapshots
+--- @field graphSize number? # #graph, to tell whether the saved variable kept every byte
 
 --- @class NAP_SnapshotCollection
 --- @field snapshot NAP_Snapshot|NAP_PartialSnapshot
@@ -105,7 +107,8 @@
 --- @field peak table<string, table<number, number>> # addonName -> {bin -> ms}
 --- @field lastTimestamp number? # timestamp of the last counted frame
 --- @field isPending boolean? # snapshot bins that are still being built
---- @field excludedKey string? # snapshot bins only; the excluded addons when they were built
+--- @field excludedAddons table<string, true>? # snapshot bins only; the excluded addons when they were built
+--- @field titles table<string, string>? # snapshot bins only; addonName -> title, for addons that are disabled or removed later
 --- @field buckets NAP_Bucket[]? # live bins only; the buckets table they were built from
 --- @field bucket NAP_Bucket? # live bins only; the last bucket that was processed
 --- @field tickIndex number? # live bins only; the last tick that was processed in that bucket
@@ -114,9 +117,25 @@
 --- @field selectionKey string? # GetGraphSelectionKey of selection
 --- @field selectionPending boolean? # snapshot bins whose Selection Total is still being added up
 --- @field selectionJob table? # snapshot bins only; identifies the running BuildGraphSelection
---- @field selectionUnavailable boolean? # snapshot bins whose frames are no longer in memory
+--- @field selectionUnavailable boolean? # snapshot bins whose frames are no longer in memory, or that were read from the saved variables
+--- @field encodeStep (fun(stopAt: number): boolean)? # snapshot bins only; the step that encodes them into snapshot.graph
+--- @field savedSelectionKey string? # snapshot bins only; selectionKey of the Selection Total in snapshot.graph
 --- @field selectionBucket NAP_Bucket? # live bins only; where a new selection is being added up, until it caught up
 --- @field selectionTickIndex number? # live bins only; the last frame of selectionBucket that was added up
+
+--- A snapshot's graph bins as saved; each list has numBins whole numbers, index 1 is bin 0, 0 for bins without a value
+--- @class NAP_SavedSnapshotGraph
+--- @field format number
+--- @field binSeconds number
+--- @field numBins number
+--- @field excludedAddons string[]
+--- @field titles table<string, string> # addonName -> title with the version at the time
+--- @field frames number[]
+--- @field frameTime number[] # microseconds
+--- @field intervals number[]
+--- @field maxInterval number[] # microseconds
+--- @field addons table<string, { sum: number[], peak: number[] }> # microseconds; includes the total without the excluded addons, and the real total
+--- @field selection { addons: string[], peak: number[] }? # the Selection Total last added up frame by frame, for exact peaks after a reload
 
 --- @class NAP_GraphSeries
 --- @field key string # addonName, or a special key for the total or the framerate
@@ -144,6 +163,8 @@
 --- @field selectionPeaks table<number, number>? # bin -> ms; exact, or an upper bound when selectionNote is set
 --- @field selectionNote string? # why the Selection Total peaks are an upper bound
 --- @field selectionPeaksAreEstimate boolean? # the Selection Total peaks are an upper bound
+--- @field totalSums table<number, number> # the Addon Total for the current exclusions
+--- @field totalPeaks table<number, number>
 
 --- @class NAP_GraphLegendEntry
 --- @field key string

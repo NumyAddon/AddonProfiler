@@ -21,6 +21,8 @@ local GRAPH_SELECTION_TOTAL_KEY = NAP.GRAPH_SELECTION_TOTAL_KEY;
 local GRAPH_FPS_KEY = NAP.GRAPH_FPS_KEY;
 local GRAPH_FRAME_TIME_KEY = NAP.GRAPH_FRAME_TIME_KEY;
 
+_G.NumyAddonProfiler = NAP;
+
 --- Note: NAP:Init() is called at the end of the script body, BEFORE the addon_loaded event
 function NAP:Init()
     for i = 1, C_AddOns.GetNumAddOns() do
@@ -69,8 +71,10 @@ function NAP:Init()
     self.eventFrame:RegisterEvent('PLAYER_REGEN_ENABLED');
     self.eventFrame:RegisterEvent('CHALLENGE_MODE_START');
     self.eventFrame:RegisterEvent('CHALLENGE_MODE_COMPLETED');
+    self.eventFrame:RegisterEvent('PLAYER_ENTERING_WORLD');
     self.eventFrame:RegisterEvent('LOADING_SCREEN_ENABLED');
     self.eventFrame:RegisterEvent('LOADING_SCREEN_DISABLED');
+    self.eventFrame:RegisterEvent('PLAYER_LOGOUT');
 
     self.collectData = true;
     self:StartPurgeTicker();
@@ -98,6 +102,7 @@ function NAP:Init()
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CHALLENGE_MODE_START');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CHALLENGE_MODE_COMPLETED');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_LEAVING_WORLD');
+            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_ENTERING_WORLD');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetElementDataForAddon');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CollectData');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PrepareFilteredData');
@@ -106,6 +111,7 @@ function NAP:Init()
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetCurrentMetrics');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CloseSnapshot');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketPeaksToOpenSnapshots');
+            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketsToOpenSnapshotGraphs');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketPeaksToSnapshot');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'ResetMetrics');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'BuildSnapshotGraph');
@@ -190,8 +196,9 @@ function NAP:MakeMouseClickMarkup(button, size)
 end
 
 --- @param addonName string # an addon, or the key of a total or of the graph's framerate line
+--- @param titles table<string, string>? # the titles kept with a snapshot graph, for addons that may be disabled or removed by now
 --- @return string # for an addon: the title from its TOC, or addonName if there's no metadata for it
-function NAP:GetAddonTitle(addonName)
+function NAP:GetAddonTitle(addonName, titles)
     if TOTAL_ADDON_METRICS_KEY == addonName then
         return NORMAL_FONT_COLOR:WrapTextInColorCode('Addon Total');
     elseif GRAPH_SELECTION_TOTAL_KEY == addonName then
@@ -200,7 +207,7 @@ function NAP:GetAddonTitle(addonName)
         return NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate');
     end
 
-    return self.addons[addonName] and self.addons[addonName].title or addonName;
+    return titles and titles[addonName] or self.addons[addonName] and self.addons[addonName].title or addonName;
 end
 
 function NAP:Print(...)
@@ -361,6 +368,7 @@ function NAP:InitDB()
         sortOrder = ORDER_DESC,
         persistEncounterSnapshots = true,
         persistChallengeModeSnapshots = true,
+        persistGraphData = true,
         --- @type table<string, NAP_EncounterSnapshot[]> # [character-realm] = snapshotCollection
         persistedEncounterSnapshots = {},
         --- @type table<string, NAP_ChallengeModeSnapshot[]> # [character-realm] = snapshotCollection
@@ -463,7 +471,6 @@ function NAP:CreateCloseOnEscMenu(rootDescription, settingKey)
     closeOnEsc:CreateRadio(NEVER, isSelected, setSelected, CLOSE_ON_ESC_NEVER);
 end
 
---- Adds the settings that apply to both the profiler and the graph window: exclusions, the frame budget and keybinds.
 --- @param rootDescription RootMenuDescriptionProxy
 function NAP:CreateSharedSettings(rootDescription)
     local function isSelected() return self.db.excludedAddons[thisAddonName] or false; end
@@ -501,6 +508,54 @@ function NAP:CreateSharedSettings(rootDescription)
     end
 
     self:CreateFrameBudgetMenu(rootDescription);
+
+    local characterKey = UnitName('player') .. '-' .. GetRealmName();
+    do
+        local function isSelected() return self.db.persistEncounterSnapshots end
+        local function setSelected()
+            self.db.persistEncounterSnapshots = not self.db.persistEncounterSnapshots;
+            if self.db.persistEncounterSnapshots then
+                self.db.persistedEncounterSnapshots[characterKey] = self.encounterSnapshots;
+            else
+                self.db.persistedEncounterSnapshots[characterKey] = nil;
+            end
+
+            return MenuResponse.Refresh;
+        end
+        local persistEncounters = rootDescription:CreateCheckbox("Persist Encounter Snapshots", isSelected, setSelected);
+        persistEncounters:SetTitleAndTextTooltip("Persist Encounter Snapshots", "Whether to save snapshots in SavedVariables, the data is saved per character.");
+    end
+    do
+        local function isSelected() return self.db.persistChallengeModeSnapshots end
+        local function setSelected()
+            self.db.persistChallengeModeSnapshots = not self.db.persistChallengeModeSnapshots;
+            if self.db.persistChallengeModeSnapshots then
+                self.db.persistedChallengeModeSnapshots[characterKey] = self.challengeModeSnapshots;
+            else
+                self.db.persistedChallengeModeSnapshots[characterKey] = nil;
+            end
+
+            return MenuResponse.Refresh;
+        end
+        local persistChallengeModes = rootDescription:CreateCheckbox("Persist Keystone Dungeon Snapshots", isSelected, setSelected);
+        persistChallengeModes:SetTitleAndTextTooltip("Persist Keystone Dungeon Snapshots", "Whether to save snapshots in SavedVariables, the data is saved per character.");
+    end
+    do
+        local function isSelected() return self.db.persistGraphData end
+        local function setSelected()
+            self.db.persistGraphData = not self.db.persistGraphData;
+            if self.db.persistGraphData then
+                self:SaveSnapshotGraphs(); -- graphs that weren't saved while it was off
+            end
+
+            return MenuResponse.Refresh;
+        end
+        local persistGraphData = rootDescription:CreateCheckbox("Persist Graph Data", isSelected, setSelected);
+        persistGraphData:SetTitleAndTextTooltip("Persist Graph Data", "Whether to also save the graphs of the persisted snapshots in SavedVariables. They take more space than the snapshots themselves.|nWhen turned off, saved graphs are removed when you log out.|n|nNeeds Persist Encounter Snapshots or Persist Keystone Dungeon Snapshots.");
+        persistGraphData:SetEnabled(function()
+            return self.db.persistEncounterSnapshots or self.db.persistChallengeModeSnapshots;
+        end);
+    end
 
     local openKeybindSettings = rootDescription:CreateButton('Set Keybinds', function()
         if InCombatLockdown() then

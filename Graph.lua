@@ -26,7 +26,7 @@ local LEGEND_ENTRY_HEIGHT = 18;
 local DEFAULT_FRAME_WIDTH = 760;
 local DEFAULT_FRAME_HEIGHT = 420;
 local MIN_FRAME_WIDTH = 620; -- the dropdown row and the close button
-local MIN_FRAME_HEIGHT = 340; -- a full legend of MAX_SERIES entries
+local MIN_FRAME_HEIGHT = 340; -- a legend of MAX_SERIES entries without scrolling
 
 local GRAPH_TYPE_AVERAGE = 'average';
 local GRAPH_TYPE_PEAK = 'peak';
@@ -88,6 +88,11 @@ local FRAME_TIME_COLOR = { 0.62, 0.62, 0.62, 1 };
 local GRID_COLOR = { 0.5, 0.5, 0.5, 0.25 };
 local BUDGET_COLOR = { 1, 0.25, 0.25, 0.8 };
 local BUDGET_SERIES_KEY = '\00budget\00';
+local SELECTION_TOTAL_KEY = NAP.GRAPH_SELECTION_TOTAL_KEY;
+local SELECTION_TOTAL_COLOR = { 1, 0.82, 0.5, 1 };
+local DIMMED_ALPHA = 0.2; -- the other lines, while a legend entry is hovered
+local WARNING_MARKUP = CreateSimpleTextureMarkup('Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew', 14, 14);
+local MANY_LINES_WARNING = ('More than %d addons make each redraw slower.'):format(MAX_SERIES);
 
 local X_GRID_STEPS = { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800 };
 
@@ -127,11 +132,19 @@ end
 local function getAddonTitle(addonName)
     if TOTAL_KEY == addonName then
         return NORMAL_FONT_COLOR:WrapTextInColorCode('Addon Total');
+    elseif SELECTION_TOTAL_KEY == addonName then
+        return NORMAL_FONT_COLOR:WrapTextInColorCode('Selection Total');
     elseif FPS_SERIES_KEY == addonName or FRAME_TIME_SERIES_KEY == addonName then
         return NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate');
     end
 
     return NAP.addons[addonName] and NAP.addons[addonName].title or addonName;
+end
+
+--- @param text string
+--- @return string
+local function stripColors(text)
+    return (text:gsub('|c%x%x%x%x%x%x%x%x', ''):gsub('|r', ''));
 end
 
 -----------------
@@ -153,14 +166,24 @@ function NAP:InvalidateGraph()
 end
 
 function NAP:InitGraphFrame()
+    local RANGE_GROUP_TIME = 'time';
+    local RANGE_GROUP_ENCOUNTER = 'encounter';
+    local RANGE_GROUP_COMBAT = 'combat';
+    local LAST_ENCOUNTER = 'Last Encounter'; -- follows the newest encounter
+    local SELECTION_PENDING_NOTE = 'The peaks of the Selection Total are being added up frame by frame. Until then, they\'re an upper bound: the peaks of the shown addons added up, at most the Addon Total\'s peak.';
+    local SELECTION_ESTIMATE_NOTE = 'The frames of this fight are no longer in memory, so the peaks of the Selection Total are an upper bound: the peaks of the shown addons added up, at most the Addon Total\'s peak.';
+
     --- @class NAP_GraphFrame: Frame, ButtonFrameTemplate
     local graphFrame = CreateFrame('Frame', 'NumyAddonProfilerGraphFrame', UIParent, 'ButtonFrameTemplate');
     self.GraphFrame = graphFrame;
 
     --- @class NAP_GraphState
     local state = {
-        --- @type { type: string, timeRange: number?, snapshot: NAP_Snapshot?, snapshotLabel: string? }
+        --- @type { type: string, timeRange: number?, snapshot: NAP_Snapshot?, snapshotLabel: string? } # what is shown, from the picks below
         range = { type = RANGE_TYPE_TIME, timeRange = self.db.graphTimeRange },
+        rangeGroup = RANGE_GROUP_TIME, -- the picked group in the range dropdown; the time range is self.db.graphTimeRange
+        --- @type NAP_Snapshot? # the picked encounter; nil for "Last Encounter"
+        encounterPick = nil,
         --- @type NAP_GraphBins? # live bins, built incrementally from the buckets
         live = nil,
         --- @type string[] # addons picked by "Automatic"
@@ -176,8 +199,26 @@ function NAP:InitGraphFrame()
         pausedAt = nil,
         --- @type NAP_GraphRendered?
         rendered = nil,
+        --- @type string? # the line of the hovered legend entry
+        highlightKey = nil,
+        --- @type string[]?
+        liveSelection = nil,
+        isSelectionRebuild = false,
+        lastFramerateMode = FRAMERATE_MODE_MS,
+        --- @type NAP_GraphLegendEntry[]?
+        legendEntries = nil,
+        --- @type table<string, number>? # key -> position of the legend as shown; kept while the cursor is on the legend
+        legendOrder = nil,
+        isLegendHeld = false,
+        --- @type string?
+        legendSignature = nil,
     };
     graphFrame.state = state;
+
+    local function hideFramerate()
+        state.lastFramerateMode = NAP.db.graphFramerateMode or state.lastFramerateMode;
+        NAP.db.graphFramerateMode = nil;
+    end
 
     graphFrame:SetSize(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT);
     graphFrame:SetPoint('CENTER', 0, 0);
@@ -307,7 +348,7 @@ function NAP:InitGraphFrame()
         settings:HookScript('OnEnter', function()
             GameTooltip:SetOwner(settings, 'ANCHOR_TOPRIGHT');
             GameTooltip:SetText('Settings');
-            GameTooltip_AddInstructionLine(GameTooltip, CreateAtlasMarkup('NPE_LeftClick', 18, 18) .. ' to open settings');
+            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. ' to open settings');
             GameTooltip:Show();
         end);
         settings:HookScript('OnLeave', function() GameTooltip:Hide(); end);
@@ -328,6 +369,7 @@ function NAP:InitGraphFrame()
             local slider = rootDescription:CreateCheckbox('Show FPS Target Slider', function() return self.db.graphShowFpsTargetSlider; end, function()
                 self.db.graphShowFpsTargetSlider = not self.db.graphShowFpsTargetSlider;
                 graphFrame.FpsTargetSlider:SetShown(self.db.graphShowFpsTargetSlider);
+                graphFrame:UpdateTableButtonPoint();
 
                 return MenuResponse.Refresh;
             end);
@@ -379,6 +421,37 @@ function NAP:InitGraphFrame()
         fpsTargetSlider:SetShown(self.db.graphShowFpsTargetSlider);
     end
 
+    local tableButton = CreateFrame('Button', nil, graphFrame, 'UIPanelButtonTemplate, UIButtonTemplate');
+    graphFrame.TableButton = tableButton;
+    do
+        tableButton:SetText('Table');
+        tableButton:SetScript('OnEnter', function()
+            GameTooltip:SetOwner(tableButton, 'ANCHOR_TOPLEFT', 0, 0);
+            GameTooltip:AddLine(HIGHLIGHT_FONT_COLOR:WrapTextInColorCode('Show the table'));
+            GameTooltip:AddLine('CPU time per addon, over the selected history range.', nil, nil, nil, true);
+            GameTooltip_AddInstructionLine(GameTooltip, '/nap');
+            GameTooltip:Show();
+        end);
+        tableButton:SetScript('OnLeave', function()
+            GameTooltip:Hide();
+        end);
+        tableButton.padding = 40;
+        DynamicResizeButton_Resize(tableButton);
+        tableButton:SetOnClickHandler(function()
+            self:ToggleFrame();
+        end);
+
+        function graphFrame:UpdateTableButtonPoint()
+            tableButton:ClearAllPoints();
+            if fpsTargetSlider:IsShown() then
+                tableButton:SetPoint('LEFT', fpsTargetSlider, 'RIGHT', 135, 0);
+            else
+                tableButton:SetPoint('LEFT', graphFrame.RefreshButton, 'RIGHT', 4, 0);
+            end
+        end
+        graphFrame:UpdateTableButtonPoint();
+    end
+
     local resizeButton = CreateFrame('Button', nil, graphFrame, 'PanelResizeButtonTemplate');
     graphFrame.ResizeButton = resizeButton;
     graphFrame:SetResizeBounds(MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
@@ -387,14 +460,16 @@ function NAP:InitGraphFrame()
 
     local plot = LibGraph:CreateGraphLine('NumyAddonProfilerGraphFrame_Plot', graphFrame.Inset, 'TOPLEFT', 'TOPLEFT', 0, 0, 100, 100);
     graphFrame.Plot = plot;
-    plot:ClearAllPoints();
-    plot:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPLEFT', 6, -22);
-    plot:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
-    plot:SetAutoScale(false);
-    plot:SetAxisDrawing(false, false);
-    plot:SetYLabels(true, false);
-    plot:SetGridColor(GRID_COLOR);
-    plot:SetLineTexture('line'); -- avoids a string concatenation per segment
+    do
+        plot:ClearAllPoints();
+        plot:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPLEFT', 6, -22);
+        plot:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
+        plot:SetAutoScale(false);
+        plot:SetAxisDrawing(false, false);
+        plot:SetYLabels(true, false);
+        plot:SetGridColor(GRID_COLOR);
+        plot:SetLineTexture('line'); -- avoids a string concatenation per segment
+    end
 
     local unitLabel = graphFrame.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
     graphFrame.UnitLabel = unitLabel;
@@ -415,22 +490,46 @@ function NAP:InitGraphFrame()
 
     local activeModeButton = CreateFrame('Button', nil, graphFrame.Inset, 'UIPanelButtonTemplate');
     graphFrame.ActiveModeButton = activeModeButton;
-    activeModeButton:SetText('Switch to Active Mode');
-    activeModeButton:SetWidth(180);
-    activeModeButton:SetPoint('TOP', messageText, 'BOTTOM', 0, -10);
-    activeModeButton:SetScript('OnClick', function()
-        self:SwitchMode(MODE_ACTIVE);
-    end);
-    activeModeButton:Hide();
-
-    graphFrame.LegendMoreText = graphFrame.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontDisableSmall');
+    do
+        activeModeButton:SetText('Switch to Active Mode');
+        activeModeButton:SetWidth(180);
+        activeModeButton:SetPoint('TOP', messageText, 'BOTTOM', 0, -10);
+        activeModeButton:SetScript('OnClick', function()
+            self:SwitchMode(MODE_ACTIVE);
+        end);
+        activeModeButton:Hide();
+    end
 
     graphFrame.xLabelPool = CreateFontStringPool(graphFrame.Inset, 'ARTWORK', 0, 'GameFontHighlightSmall');
     graphFrame.fpsLabelPool = CreateFontStringPool(graphFrame.Inset, 'ARTWORK', 0, 'GameFontDisableSmall');
-    graphFrame.legendPool = CreateFramePool('Frame', graphFrame.Inset, nil, function(_, legendEntry)
-        legendEntry:Hide();
-        legendEntry:ClearAllPoints();
-    end);
+
+    local legend = CreateFrame('Frame', nil, graphFrame.Inset);
+    graphFrame.Legend = legend;
+    do
+        legend:SetPoint('TOPLEFT', plot, 'TOPRIGHT', 8, 0);
+        legend:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -4, 20);
+        local scrollBox = CreateFrame('Frame', nil, legend, 'WowScrollBoxList');
+        legend.ScrollBox = scrollBox;
+        local scrollBar = CreateFrame('EventFrame', nil, legend, 'MinimalScrollBar');
+        legend.ScrollBar = scrollBar;
+        scrollBar:SetPoint('TOPRIGHT', 0, 0);
+        scrollBar:SetPoint('BOTTOMRIGHT', 0, 0);
+        local view = CreateScrollBoxListLinearView();
+        view:SetElementExtent(LEGEND_ENTRY_HEIGHT);
+        view:SetElementInitializer('Button', function(button, entry)
+            graphFrame:InitLegendEntry(button, entry);
+        end);
+        ScrollUtil.InitScrollBoxListWithScrollBar(scrollBox, scrollBar, view);
+        local anchorsWithBar = {
+            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
+            CreateAnchor('BOTTOMRIGHT', scrollBar, 'BOTTOMLEFT', -2, 0),
+        };
+        local anchorsWithoutBar = {
+            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
+            CreateAnchor('BOTTOMRIGHT', legend, 'BOTTOMRIGHT', 0, 0),
+        };
+        ScrollUtil.AddManagedScrollBarVisibilityBehavior(scrollBox, scrollBar, anchorsWithBar, anchorsWithoutBar);
+    end
 
     do -- hover
         local hover = CreateFrame('Frame', nil, graphFrame.Inset);
@@ -519,7 +618,11 @@ function NAP:InitGraphFrame()
                     end
                 elseif frameCount then
                     local sums, peaks = bins.sum[series.key], bins.peak[series.key];
-                    valueText = ('%.3f / %.3f ms'):format(
+                    if SELECTION_TOTAL_KEY == series.key then
+                        sums, peaks = rendered.selectionSums, rendered.selectionPeaks;
+                    end
+                    local isEstimate = SELECTION_TOTAL_KEY == series.key and rendered.selectionPeaksAreEstimate;
+                    valueText = (isEstimate and '%.3f / up to %.3f ms' or '%.3f / %.3f ms'):format(
                         (sums and sums[bin] or 0) / frameCount,
                         peaks and peaks[bin] or 0
                     );
@@ -534,6 +637,9 @@ function NAP:InitGraphFrame()
             end
             if rendered.note then
                 GameTooltip:AddLine(rendered.note, 1, 1, 1, true);
+            end
+            if rendered.selectionNote then
+                GameTooltip:AddLine(WARNING_MARKUP .. ' ' .. rendered.selectionNote, 1, 1, 1, true);
             end
             GameTooltip:Show();
         end
@@ -567,6 +673,7 @@ function NAP:InitGraphFrame()
     do
         typeDropdown:SetPoint('TOPLEFT', 16, -31);
         typeDropdown:SetWidth(180);
+        typeDropdown:EnableMouseWheel(true);
         --- @param rootDescription RootMenuDescriptionProxy
         typeDropdown:SetupMenu(function(_, rootDescription)
             rootDescription:CreateTitle('Graph');
@@ -583,28 +690,97 @@ function NAP:InitGraphFrame()
         end);
     end
 
+    --- @param encounterData NAP_EncounterSnapshot
+    --- @return string
+    local function formatEncounter(index, encounterData)
+        return ('%d - %s (%s)'):format(index, encounterData.name, encounterData.kill and 'Kill' or 'Wipe');
+    end
+
+    --- @param pick NAP_Snapshot? # nil for the newest
+    --- @return NAP_Snapshot? snapshot # an encounter with a finished graph
+    --- @return string? label
+    local function findEncounter(pick)
+        for index, encounterData in ipairs_reverse(self.encounterSnapshots) do
+            local graph = self.snapshotGraphs[encounterData.snapshot];
+            if graph and not graph.isPending and (pick == nil or pick == encounterData.snapshot) then
+                return encounterData.snapshot, formatEncounter(index, encounterData);
+            end
+        end
+    end
+
+    --- @return NAP_Snapshot? # the newest combat with a finished graph
+    local function findLatestCombat()
+        for _, combatData in ipairs_reverse(self.combatSnapshots) do
+            local graph = self.snapshotGraphs[combatData.snapshot];
+            if graph and not graph.isPending then
+                return combatData.snapshot;
+            end
+        end
+    end
+
+    --- @param combat NAP_Snapshot?
+    --- @return string
+    local function formatLastCombat(combat)
+        return combat and ('Last Combat (%s)'):format(formatAxisTime(combat.endTime - combat.startTime, true)) or 'Last Combat';
+    end
+
+    --- Shows the range picked in the range dropdown; "Last Encounter" and "Last Combat" move on to newer fights.
+    function graphFrame:ApplyRange()
+        local range;
+        if state.rangeGroup == RANGE_GROUP_ENCOUNTER then
+            local snapshot, label;
+            if state.encounterPick then
+                snapshot, label = findEncounter(state.encounterPick);
+            end
+            if not snapshot then
+                snapshot, label = findEncounter(nil), LAST_ENCOUNTER;
+            end
+            range = { type = RANGE_TYPE_SNAPSHOT, snapshot = snapshot, snapshotLabel = label };
+        elseif state.rangeGroup == RANGE_GROUP_COMBAT then
+            local combat = findLatestCombat();
+            range = { type = RANGE_TYPE_SNAPSHOT, snapshot = combat, snapshotLabel = formatLastCombat(combat) };
+        else
+            range = { type = RANGE_TYPE_TIME, timeRange = NAP.db.graphTimeRange };
+        end
+        local previous = state.range;
+        state.range = range;
+        self:UpdateRangeText();
+        if range.type ~= previous.type or range.snapshot ~= previous.snapshot or range.timeRange ~= previous.timeRange then
+            self:Invalidate();
+        end
+    end
+
     local rangeDropdown = CreateFrame('DropdownButton', nil, graphFrame, 'WowStyle1DropdownTemplate');
     graphFrame.RangeDropdown = rangeDropdown;
     do
         rangeDropdown:SetPoint('LEFT', typeDropdown, 'RIGHT', 8, 0);
         rangeDropdown:SetWidth(200);
 
-        local function isTimeRangeSelected(seconds)
-            return state.range.type == RANGE_TYPE_TIME and state.range.timeRange == seconds;
+        -- like the main frame: each group keeps its own pick, and picking keeps the menu open
+        local function isGroupSelected(group) return state.rangeGroup == group; end
+        local function selectGroup(group)
+            state.rangeGroup = group;
+            graphFrame:ApplyRange();
+
+            return MenuResponse.Refresh;
         end
-        local function setTimeRange(seconds)
-            state.range = { type = RANGE_TYPE_TIME, timeRange = seconds };
+        local function isTimeRangeSelected(seconds) return self.db.graphTimeRange == seconds; end
+        local function selectTimeRange(seconds)
             self.db.graphTimeRange = seconds;
-            graphFrame:Invalidate();
-            graphFrame:UpdateRangeText();
+
+            return selectGroup(RANGE_GROUP_TIME);
         end
-        local function isSnapshotSelected(data)
-            return state.range.type == RANGE_TYPE_SNAPSHOT and state.range.snapshot == data.snapshot;
+        --- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
+        local function isEncounterSelected(snapshot)
+            if not snapshot then return state.encounterPick == nil; end
+
+            return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == findEncounter(nil));
         end
-        local function setSnapshot(data)
-            state.range = { type = RANGE_TYPE_SNAPSHOT, snapshot = data.snapshot, snapshotLabel = data.label };
-            graphFrame:Invalidate();
-            graphFrame:UpdateRangeText();
+        --- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
+        local function selectEncounter(snapshot)
+            state.encounterPick = snapshot or nil;
+
+            return selectGroup(RANGE_GROUP_ENCOUNTER);
         end
 
         function graphFrame:UpdateRangeText()
@@ -618,37 +794,30 @@ function NAP:InitGraphFrame()
         --- @param rootDescription RootMenuDescriptionProxy
         rangeDropdown:SetupMenu(function(_, rootDescription)
             rootDescription:CreateTitle('Range');
-            local timeRange = rootDescription:CreateButton('Last X Seconds');
+            local timeRange = rootDescription:CreateRadio('Last X Seconds', isGroupSelected, selectGroup, RANGE_GROUP_TIME);
             timeRange:SetTitleAndTextTooltip('Last X Seconds', 'Live graph of the most recent data. Only available in Active Mode.');
             for _, seconds in ipairs(NAP.HISTORY_TIME_RANGES) do
-                timeRange:CreateRadio(SecondsToTime(seconds, false, true), isTimeRangeSelected, setTimeRange, seconds);
+                timeRange:CreateRadio(SecondsToTime(seconds, false, true), isTimeRangeSelected, selectTimeRange, seconds);
             end
 
-            local combat; -- the newest combat with a finished graph; the newest one may still be ongoing
-            for _, combatData in ipairs_reverse(self.combatSnapshots) do
-                local graph = self.snapshotGraphs[combatData.snapshot];
-                if graph and not graph.isPending then
-                    combat = combatData.snapshot;
-                    break;
-                end
-            end
-            local combatLabel = combat and ('Last Combat (%s)'):format(formatAxisTime(combat.endTime - combat.startTime, true)) or 'Last Combat';
-            local lastCombat = rootDescription:CreateRadio(combatLabel, isSnapshotSelected, setSnapshot, { snapshot = combat, label = combatLabel });
-            lastCombat:SetEnabled(combat ~= nil);
-            lastCombat:SetTitleAndTextTooltip('Last Combat', 'Only available for fights recorded in Active Mode during this session.');
-
-            local encounters = rootDescription:CreateButton('Encounters');
+            local encounters = rootDescription:CreateRadio('Encounters', isGroupSelected, selectGroup, RANGE_GROUP_ENCOUNTER);
             encounters:SetTitleAndTextTooltip('Encounters', 'Boss encounters recorded in Active Mode during this session. Graphs are not saved between sessions.');
-            local hasEncounter = false;
+            local hasEncounter = findEncounter(nil) ~= nil;
+            if hasEncounter then
+                encounters:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, false);
+            end
             for index, encounterData in ipairs_reverse(self.encounterSnapshots) do
                 local graph = self.snapshotGraphs[encounterData.snapshot];
                 if graph and not graph.isPending then
-                    hasEncounter = true;
-                    local label = ('%d - %s (%s)'):format(index, encounterData.name, encounterData.kill and 'Kill' or 'Wipe');
-                    encounters:CreateRadio(label, isSnapshotSelected, setSnapshot, { snapshot = encounterData.snapshot, label = label });
+                    encounters:CreateRadio(formatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData.snapshot);
                 end
             end
             encounters:SetEnabled(hasEncounter);
+
+            local combat = findLatestCombat();
+            local lastCombat = rootDescription:CreateRadio(formatLastCombat(combat), isGroupSelected, selectGroup, RANGE_GROUP_COMBAT);
+            lastCombat:SetEnabled(combat ~= nil);
+            lastCombat:SetTitleAndTextTooltip('Last Combat', 'Only available for fights recorded in Active Mode during this session.');
         end);
     end
 
@@ -666,10 +835,21 @@ function NAP:InitGraphFrame()
 
             return MenuResponse.Refresh;
         end
+        local function isSelectionTotalSelected() return self.db.graphShowSelectionTotal; end
+        local function toggleSelectionTotal()
+            self.db.graphShowSelectionTotal = not self.db.graphShowSelectionTotal;
+            graphFrame:Redraw(true);
+
+            return MenuResponse.Refresh;
+        end
         local function isFramerateModeSelected(mode) return self.db.graphFramerateMode == mode; end
         -- the two Framerate options exclude each other; unchecking the active one hides the framerate line
         local function toggleFramerateMode(mode)
-            self.db.graphFramerateMode = self.db.graphFramerateMode ~= mode and mode or nil;
+            if self.db.graphFramerateMode == mode then
+                hideFramerate();
+            else
+                self.db.graphFramerateMode = mode;
+            end
             graphFrame:Redraw(true);
 
             return MenuResponse.Refresh;
@@ -677,6 +857,15 @@ function NAP:InitGraphFrame()
         local function isSelectionSelected(selection) return self.db.graphAddonSelection == selection; end
         -- Top 5 and All exclude each other; unchecking the active one switches to the manual selection
         local function toggleSelection(selection)
+            if self.db.graphAddonSelection ~= selection then
+                -- every addon pinned, e.g. after a legend click under All Addons: the pins would hide the change
+                local allPinned = false;
+                for addonName in pairs(graphFrame:GetAddonUsage()) do
+                    allPinned = self.db.graphAddons[addonName] or false;
+                    if not allPinned then break; end
+                end
+                if allPinned then wipe(self.db.graphAddons); end
+            end
             self.db.graphAddonSelection = self.db.graphAddonSelection == selection and SELECTION_MANUAL or selection;
             state.lastAutoRank = 0;
             graphFrame:Redraw(true);
@@ -700,6 +889,8 @@ function NAP:InitGraphFrame()
             rootDescription:CreateTitle('Addons');
             local total = rootDescription:CreateCheckbox(getAddonTitle(TOTAL_KEY), isTotalSelected, toggleTotal);
             total:SetTitleAndTextTooltip('Addon Total', 'All addons combined, without excluded addons. Not shown on the Share of Addon CPU graph.');
+            local selectionTotal = rootDescription:CreateCheckbox(getAddonTitle(SELECTION_TOTAL_KEY), isSelectionTotalSelected, toggleSelectionTotal);
+            selectionTotal:SetTitleAndTextTooltip('Selection Total', 'The addons shown in the graph combined.');
             local framerateMs = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (as ms)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_MS);
             framerateMs:SetTitleAndTextTooltip('Framerate (as ms)', 'Show how long each frame took, on the same scale as the CPU time, with the matching FPS on the right. A higher line means a lower framerate; above the budget line, you\'re below your FPS target. On the Peak CPU Time graph, this is the slowest frame. Not shown on the Share of Addon CPU graph.');
             framerateMs:SetEnabled(self.db.graphType ~= GRAPH_TYPE_SHARE);
@@ -712,6 +903,14 @@ function NAP:InitGraphFrame()
             all:SetTitleAndTextTooltip('All Addons', 'Show every addon that used CPU time in the shown range. Many lines make each redraw slower.');
             rootDescription:CreateDivider();
             rootDescription:CreateTitle('Pinned Addons');
+            local unpinAll = rootDescription:CreateButton('Unpin All', function()
+                wipe(self.db.graphAddons);
+                state.lastAutoRank = 0;
+                graphFrame:Redraw(true);
+
+                return MenuResponse.Refresh;
+            end);
+            unpinAll:SetEnabled(function() return next(self.db.graphAddons) ~= nil; end);
 
             local usage = graphFrame:GetAddonUsage();
             local addonNames = {};
@@ -723,16 +922,17 @@ function NAP:InitGraphFrame()
 
                 return a < b;
             end);
-            local selectedCount = 0;
+            local shownAddons = state.rendered and state.rendered.addonKeys or {};
             for _, addonName in ipairs(addonNames) do
-                if isAddonSelected(addonName) then selectedCount = selectedCount + 1; end
-            end
-            for _, addonName in ipairs(addonNames) do
-                local checkbox = rootDescription:CreateCheckbox(getAddonTitle(addonName), isAddonSelected, toggleAddon, addonName);
-                checkbox:SetTitleAndTextTooltip(getAddonTitle(addonName), 'Pin this addon, so it is always shown.');
-                if selectedCount >= MAX_SERIES - 1 and not isAddonSelected(addonName) then
-                    checkbox:SetEnabled(false);
-                end
+                local title = getAddonTitle(addonName);
+                local checkbox = rootDescription:CreateCheckbox(title, isAddonSelected, toggleAddon, addonName);
+                checkbox:SetTooltip(function(tooltip)
+                    GameTooltip_SetTitle(tooltip, title);
+                    GameTooltip_AddNormalLine(tooltip, 'Pin this addon, so it is always shown.');
+                    if #shownAddons >= MAX_SERIES and not tContains(shownAddons, addonName) then
+                        GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING);
+                    end
+                end);
             end
             rootDescription:SetScrollMode(400);
         end);
@@ -749,7 +949,7 @@ function NAP:InitGraphFrame()
     --- @return boolean isComplete # false while a rebuild is still catching up
     function graphFrame:UpdateLiveBins()
         local isComplete;
-        state.live, isComplete = NAP:UpdateGraphLiveBins(state.live, state.range.timeRange, self:GetNow());
+        state.live, isComplete = NAP:UpdateGraphLiveBins(state.live, state.range.timeRange, self:GetNow(), state.liveSelection);
 
         return isComplete;
     end
@@ -818,6 +1018,8 @@ function NAP:InitGraphFrame()
         for _, key in ipairs(keys) do
             if TOTAL_KEY == key or FPS_SERIES_KEY == key then
                 colors[key] = TOTAL_COLOR;
+            elseif SELECTION_TOTAL_KEY == key then
+                colors[key] = SELECTION_TOTAL_COLOR;
             elseif FRAME_TIME_SERIES_KEY == key then
                 colors[key] = FRAME_TIME_COLOR;
             else
@@ -859,16 +1061,22 @@ function NAP:InitGraphFrame()
 
             return;
         end
+        if state.liveSelection and (graphType ~= GRAPH_TYPE_PEAK or not NAP.db.graphShowSelectionTotal) then
+            state.liveSelection = nil; -- only the Peak graph needs the frame by frame sum
+        end
         if isLive then
             state.isCatchingUp = not self:UpdateLiveBins();
             if state.isCatchingUp then
                 if not state.rendered then -- otherwise the previous graph stays until the new data is in
                     self:ShowMessage('Collecting data...', false);
                 end
-                state.lastAutoRank = 0; -- rank again on the complete data
+                if not state.isSelectionRebuild then
+                    state.lastAutoRank = 0; -- rank again on the complete data
+                end
 
                 return;
             end
+            state.isSelectionRebuild = false;
         end
 
         local bins, firstBin, lastBin = self:GetBinsAndRange();
@@ -881,13 +1089,12 @@ function NAP:InitGraphFrame()
         state.lastRenderedBin = lastBin;
 
         local keys = {};
+        local addonKeys = {}; -- the addon lines
+        local usage = self:GetAddonUsage();
+        local hasSelectionTotal, showSelectionTotal = false, false;
         if graphType == GRAPH_TYPE_FPS then
             keys[1] = FPS_SERIES_KEY;
         else
-            if NAP.db.graphShowTotal and graphType ~= GRAPH_TYPE_SHARE then
-                t_insert(keys, TOTAL_KEY);
-            end
-            local usage = self:GetAddonUsage();
             local selection = NAP.db.graphAddonSelection;
             local pinned = {};
             for addonName in pairs(NAP.db.graphAddons) do
@@ -898,7 +1105,7 @@ function NAP:InitGraphFrame()
             table.sort(pinned, function(a, b) return (usage[a] or 0) > (usage[b] or 0); end);
             if SELECTION_TOP == selection then
                 for _, addonName in ipairs(pinned) do
-                    t_insert(keys, addonName);
+                    t_insert(addonKeys, addonName);
                 end
                 local unpinnedUsage = {};
                 for addonName, addonUsage in pairs(usage) do
@@ -907,32 +1114,78 @@ function NAP:InitGraphFrame()
                     end
                 end
                 for _, addonName in ipairs(self:GetAutoAddons(unpinnedUsage, now, force and state.lastAutoRank == 0)) do
-                    t_insert(keys, addonName);
+                    t_insert(addonKeys, addonName);
                 end
             elseif SELECTION_ALL == selection then
-                local all = {};
                 for addonName in pairs(usage) do
-                    t_insert(all, addonName);
+                    t_insert(addonKeys, addonName);
                 end
-                table.sort(all, function(a, b) return usage[a] > usage[b]; end);
-                for _, addonName in ipairs(all) do
-                    t_insert(keys, addonName);
-                end
+                table.sort(addonKeys, function(a, b) return usage[a] > usage[b]; end);
             else
                 for _, addonName in ipairs(pinned) do
-                    t_insert(keys, addonName);
+                    t_insert(addonKeys, addonName);
                 end
             end
-            if SELECTION_MANUAL == selection then -- the menu already limits pins; this only guards saved data
-                for index = #keys, MAX_SERIES + 1, -1 do
-                    keys[index] = nil;
+
+            if NAP.db.graphShowTotal and graphType ~= GRAPH_TYPE_SHARE then
+                t_insert(keys, TOTAL_KEY);
+            end
+            -- with every addon shown, the Selection Total is the Addon Total; its frame by frame sum is costly
+            local isShownAddon = {};
+            for _, addonName in ipairs(addonKeys) do
+                isShownAddon[addonName] = true;
+            end
+            for addonName in pairs(usage) do
+                if not isShownAddon[addonName] then
+                    hasSelectionTotal = true;
+                    break;
                 end
+            end
+            showSelectionTotal = NAP.db.graphShowSelectionTotal and hasSelectionTotal;
+            if not showSelectionTotal then
+                state.liveSelection = nil;
+            end
+            if showSelectionTotal then
+                t_insert(keys, SELECTION_TOTAL_KEY);
+            end
+            for _, addonName in ipairs(addonKeys) do
+                t_insert(keys, addonName);
             end
             if NAP.db.graphFramerateMode and graphType ~= GRAPH_TYPE_SHARE then
                 t_insert(keys, FRAME_TIME_SERIES_KEY); -- last, so it's drawn behind the addons
             end
         end
         local colors = assignColors(keys);
+
+        -- the Selection Total: the shown addons added up; their peaks only add up to an upper bound
+        local selectionSums, selectionPeaks, selectionNote, selectionPeaksAreEstimate;
+        if showSelectionTotal then
+            selectionSums, selectionPeaks = {}, {};
+            local totalPeaks = bins.peak[TOTAL_KEY] or {};
+            for bin = firstBin, lastBin do
+                local sum, peak = 0, 0;
+                for _, addonName in ipairs(addonKeys) do
+                    local sums, peaks = bins.sum[addonName], bins.peak[addonName];
+                    sum = sum + (sums and sums[bin] or 0);
+                    peak = peak + (peaks and peaks[bin] or 0);
+                end
+                if sum > 0 then
+                    selectionSums[bin] = sum;
+                    selectionPeaks[bin] = math_min(peak, totalPeaks[bin] or peak);
+                end
+            end
+            local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
+            local function isExact() return bins.selectionKey == selectionKey and not bins.selectionPending; end
+            if graphType == GRAPH_TYPE_PEAK and not isExact() then
+                selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
+            end
+            if isExact() then -- also when it finished right away
+                selectionPeaks = bins.peak[SELECTION_TOTAL_KEY] or {};
+                selectionNote = nil;
+            else
+                selectionPeaksAreEstimate = true;
+            end
+        end
 
         local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
         local totalSums = bins.sum[TOTAL_KEY] or {};
@@ -941,7 +1194,12 @@ function NAP:InitGraphFrame()
         local maxFps = 0;
         local series = {};
         for _, key in ipairs(keys) do
-            local sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
+            local sums, peaks;
+            if SELECTION_TOTAL_KEY == key then
+                sums, peaks = selectionSums, selectionPeaks;
+            else
+                sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
+            end
             local values = {};
             for bin = firstBin, lastBin do
                 local frameCount = frames[bin];
@@ -988,13 +1246,15 @@ function NAP:InitGraphFrame()
         local budgetValue, budgetTitle;
         local fpsTarget = NAP:GetFpsTarget();
         local showBudget = NAP.db.graphShowBudgetLine;
-        if showBudget and (graphType == GRAPH_TYPE_AVERAGE or graphType == GRAPH_TYPE_PEAK) then
-            budgetValue = NAP:GetFrameBudgetMs();
+        if graphType == GRAPH_TYPE_AVERAGE or graphType == GRAPH_TYPE_PEAK then
             budgetTitle = ('Frame budget (%d FPS)'):format(fpsTarget);
-        elseif showBudget and graphType == GRAPH_TYPE_FPS then
-            budgetValue = fpsTarget;
+            budgetValue = showBudget and NAP:GetFrameBudgetMs() or nil;
+        elseif graphType == GRAPH_TYPE_FPS then
             budgetTitle = 'FPS target';
-            maxValue = math_max(maxValue, budgetValue);
+            if showBudget then
+                budgetValue = fpsTarget;
+                maxValue = math_max(maxValue, budgetValue);
+            end
         end
 
         local newYMax, yGrid = niceAxis(math_max(typeInfo.minYMax, maxValue * 1.1));
@@ -1042,9 +1302,11 @@ function NAP:InitGraphFrame()
         self:UpdateFpsLabels(tContains(keys, FRAME_TIME_SERIES_KEY), fpsStep);
 
         -- LibGraph doesn't clip, so a budget line above the Y axis is left out
+        local lines, drawnKeys = {}, {};
         local budgetInView = budgetValue and budgetValue <= state.yMax;
         if budgetInView then
-            plotFrame:AddDataSeries({ { xMin, budgetValue }, { xMax, budgetValue } }, BUDGET_COLOR);
+            t_insert(lines, { key = BUDGET_SERIES_KEY, color = BUDGET_COLOR, points = { { xMin, budgetValue }, { xMax, budgetValue } } });
+            drawnKeys[BUDGET_SERIES_KEY] = true;
         end
         if budgetValue and not budgetInView then
             self.UnitLabel:SetText(('%s  |cff808080(%s: %.1f %s, above this graph)|r'):format(typeInfo.unit, budgetTitle, budgetValue, typeInfo.unit));
@@ -1052,31 +1314,33 @@ function NAP:InitGraphFrame()
             self.UnitLabel:SetText(typeInfo.unit);
         end
 
-        -- LibGraph connects every point, so each run without gaps is its own series
+        -- LibGraph connects every point, so each run is its own series; a lone point becomes a short dash
+        local dashHalfWidth = math_max(binSeconds / 2, span / math_max(1, plotFrame:GetWidth()) * 3); -- at least 3 px on each side
+        -- slow frames leave empty bins between their neighbours; only longer gaps (loading screens, logging off) break a line
+        local maxGapBins = math_max(1, math_floor(5 / binSeconds));
         for index = #series, 1, -1 do
             local entry = series[index];
-            local points;
+            local points, lastValueBin;
             for bin = firstBin, lastBin + 1 do
-                local value = entry.values[bin];
-                if value and bin <= lastBin then
+                local value = bin <= lastBin and entry.values[bin] or nil;
+                if points and (not value and bin - lastValueBin > maxGapBins or bin > lastBin) then
+                    if not points[2] then
+                        local x, y = points[1][1], points[1][2];
+                        points = { { math_max(xMin, x - dashHalfWidth), y }, { math_min(xMax, x + dashHalfWidth), y } };
+                    end
+                    t_insert(lines, { key = entry.key, color = entry.color, points = points });
+                    drawnKeys[entry.key] = true;
+                    points = nil;
+                end
+                if value then
                     points = points or {};
                     t_insert(points, { xOfBin(bin), math_min(value * (entry.scale or 1), state.yMax) });
-                elseif points then
-                    if points[2] then
-                        plotFrame:AddDataSeries(points, entry.color);
-                    end
-                    points = nil;
+                    lastValueBin = bin;
                 end
             end
         end
 
         self:UpdateXLabels(xMin, xMax, xGrid, span >= 120);
-        local legendSeries = series;
-        if budgetInView then
-            legendSeries = CopyTable(series, true);
-            t_insert(legendSeries, { key = BUDGET_SERIES_KEY, title = budgetTitle, color = BUDGET_COLOR, values = {} });
-        end
-        self:UpdateLegend(legendSeries);
         self:HideMessage();
         state.rendered = {
             series = series,
@@ -1089,8 +1353,137 @@ function NAP:InitGraphFrame()
             timeText = timeText,
             budgetText = budgetValue and ('%s: %.1f %s'):format(budgetTitle, budgetValue, typeInfo.unit) or nil,
             note = not isLive and bins.excludedKey ~= NAP:GetGraphExcludedKey() and 'The Addon Total of this graph still uses the addons that were excluded when the fight ended.' or nil,
+            lines = lines,
+            drawnKeys = drawnKeys,
+            addonKeys = addonKeys,
+            selectionSums = selectionSums,
+            selectionPeaks = selectionPeaks,
+            selectionNote = selectionNote,
+            selectionPeaksAreEstimate = selectionPeaksAreEstimate,
         };
+        self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal));
+        self:DrawLines();
         self.Hover.hoveredBin = nil;
+    end
+
+    --- Starts adding up the shown addons frame by frame, for exact Selection Total peaks, if their frames are still in memory.
+    --- @param bins NAP_GraphBins
+    --- @param addonKeys string[]
+    --- @param selectionKey string
+    --- @param isLive boolean
+    --- @return string note # why the peaks are an upper bound for now
+    function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
+        if isLive then
+            -- the live bins are rebuilt with the new selection on the next redraw
+            if not state.liveSelection or NAP:GetGraphSelectionKey(state.liveSelection) ~= selectionKey then
+                state.liveSelection = CopyTable(addonKeys, true);
+                state.isSelectionRebuild = true;
+                RunNextFrame(function() self:Redraw(true); end); -- also while paused
+            end
+
+            return SELECTION_PENDING_NOTE;
+        end
+        local snapshot = state.range.snapshot;
+        if snapshot and bins.selectionKey ~= selectionKey and not bins.selectionUnavailable then
+            local isStarting = true;
+            local started = NAP:BuildGraphSelection(bins, snapshot.startTime, snapshot.endTime, CopyTable(addonKeys, true), function()
+                if isStarting then return; end -- finished right away; the redraw that started it uses it
+                if state.rendered and state.rendered.bins == bins then
+                    self:Redraw(true);
+                end
+            end);
+            isStarting = false;
+            bins.selectionUnavailable = not started or nil;
+        end
+
+        return bins.selectionUnavailable and SELECTION_ESTIMATE_NOTE or SELECTION_PENDING_NOTE;
+    end
+
+    --- Draws the lines of the last redraw; while a legend entry is hovered, its line is drawn last and the others are dimmed.
+    function graphFrame:DrawLines()
+        local rendered = state.rendered;
+        if not rendered then return; end
+        local plotFrame = self.Plot;
+        plotFrame:ResetData();
+        local highlightKey = state.highlightKey;
+        if highlightKey and not rendered.drawnKeys[highlightKey] then
+            highlightKey = nil;
+        end
+        for _, line in ipairs(rendered.lines) do
+            if not highlightKey then
+                plotFrame:AddDataSeries(line.points, line.color);
+            elseif line.key ~= highlightKey then
+                local color = line.color;
+                plotFrame:AddDataSeries(line.points, { color[1], color[2], color[3], (color[4] or 1) * DIMMED_ALPHA });
+            end
+        end
+        if highlightKey then
+            for _, line in ipairs(rendered.lines) do
+                if line.key == highlightKey then
+                    plotFrame:AddDataSeries(line.points, line.color);
+                end
+            end
+        end
+    end
+
+    --- Every line that can be shown: the totals, the framerate and the budget line, then the shown addons, then every other addon with data.
+    --- @param series NAP_GraphSeries[]
+    --- @param addonKeys string[]
+    --- @param usage table<string, number>
+    --- @param budgetTitle string?
+    --- @param selectionNote string?
+    --- @return NAP_GraphLegendEntry[]
+    --- @param hasSelectionTotal boolean # false when every addon is shown, or none
+    function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal)
+        local graphType = NAP.db.graphType;
+        local colorOf = {};
+        for _, entry in ipairs(series) do
+            colorOf[entry.key] = entry.color;
+        end
+        local entries = {};
+        --- @param isShown boolean # for the totals, framerate and budget: whether the setting is on
+        local function addEntry(key, title, color, isShown, isAddon, warning)
+            t_insert(entries, { key = key, title = title, color = color, isShown = isShown, isAddon = isAddon, warning = warning });
+        end
+        if graphType == GRAPH_TYPE_FPS then
+            addEntry(FPS_SERIES_KEY, getAddonTitle(FPS_SERIES_KEY), TOTAL_COLOR, true, false);
+        else
+            if graphType ~= GRAPH_TYPE_SHARE then
+                addEntry(TOTAL_KEY, getAddonTitle(TOTAL_KEY), TOTAL_COLOR, NAP.db.graphShowTotal, false);
+            end
+            if hasSelectionTotal then
+                addEntry(SELECTION_TOTAL_KEY, getAddonTitle(SELECTION_TOTAL_KEY), SELECTION_TOTAL_COLOR, NAP.db.graphShowSelectionTotal, false, selectionNote);
+            end
+            if graphType ~= GRAPH_TYPE_SHARE then
+                addEntry(FRAME_TIME_SERIES_KEY, getAddonTitle(FRAME_TIME_SERIES_KEY), FRAME_TIME_COLOR, NAP.db.graphFramerateMode ~= nil, false);
+            end
+        end
+        if budgetTitle then
+            addEntry(BUDGET_SERIES_KEY, budgetTitle, BUDGET_COLOR, NAP.db.graphShowBudgetLine, false);
+        end
+        if graphType == GRAPH_TYPE_FPS then return entries; end
+
+        local isShownAddon = {};
+        for _, addonName in ipairs(addonKeys) do
+            isShownAddon[addonName] = true;
+            addEntry(addonName, getAddonTitle(addonName), colorOf[addonName], true, true);
+        end
+        local others = {};
+        for addonName in pairs(usage) do
+            if not isShownAddon[addonName] then
+                t_insert(others, addonName);
+            end
+        end
+        table.sort(others, function(a, b)
+            if usage[a] ~= usage[b] then return usage[a] > usage[b]; end
+
+            return a < b;
+        end);
+        for _, addonName in ipairs(others) do
+            addEntry(addonName, getAddonTitle(addonName), nil, false, true);
+        end
+
+        return entries;
     end
 
     --- The FPS scale on the right of the CPU time graphs, matching the framerate line: 1000 / ms
@@ -1131,59 +1524,158 @@ function NAP:InitGraphFrame()
         end
     end
 
-    --- @param series { key: string, title: string, color: number[] }[]
-    function graphFrame:UpdateLegend(series)
-        self.legendPool:ReleaseAll();
-        self.LegendMoreText:SetText('');
-        local maxEntries = math_max(1, math_floor(self.Plot:GetHeight() / LEGEND_ENTRY_HEIGHT));
-        local hiddenCount = #series > maxEntries and #series - maxEntries + 1 or 0;
-        for index, entry in ipairs(series) do
-            if hiddenCount > 0 and index >= maxEntries then
-                self.LegendMoreText:SetPoint('TOPLEFT', self.Plot, 'TOPRIGHT', 30, -(index - 1) * LEGEND_ENTRY_HEIGHT - 3);
-                self.LegendMoreText:SetFormattedText('+ %d more', hiddenCount);
-                break;
+    --- @param entries NAP_GraphLegendEntry[]
+    function graphFrame:UpdateLegend(entries)
+        state.legendEntries = entries;
+        local order = state.legendOrder;
+        state.isLegendHeld = order ~= nil and self.Legend:IsMouseOver();
+        if state.isLegendHeld then
+            --- @cast order -nil
+            -- don't move entries under the cursor; new ones go at the end
+            local held = CopyTable(entries, true);
+            for index, entry in ipairs(held) do
+                if not order[entry.key] then
+                    order[entry.key] = 1000000 + index;
+                end
             end
-            local legendEntry, isNew = self.legendPool:Acquire();
-            if isNew then
-                legendEntry:SetSize(LEGEND_WIDTH - 16, LEGEND_ENTRY_HEIGHT);
-                legendEntry:EnableMouse(true);
-                local swatch = legendEntry:CreateTexture(nil, 'ARTWORK');
-                swatch:SetSize(12, 3);
-                swatch:SetPoint('LEFT', 0, 0);
-                legendEntry.Swatch = swatch;
-                local text = legendEntry:CreateFontString(nil, 'ARTWORK', 'GameFontHighlightSmall');
-                text:SetPoint('LEFT', swatch, 'RIGHT', 6, 0);
-                text:SetPoint('RIGHT', 0, 0);
-                text:SetJustifyH('LEFT');
-                text:SetWordWrap(false);
-                legendEntry.Text = text;
-                legendEntry:SetScript('OnEnter', function()
-                    GameTooltip:SetOwner(legendEntry, 'ANCHOR_LEFT');
-                    GameTooltip:AddLine(legendEntry.title);
-                    if legendEntry.addonName and NAP.addons[legendEntry.addonName] then
-                        GameTooltip:AddLine(legendEntry.addonName, 1, 1, 1);
-                    end
-                    if self:HasLegendMenu(legendEntry.addonName) then
-                        GameTooltip_AddInstructionLine(GameTooltip, CreateAtlasMarkup('NPE_RightClick', 18, 18) .. ' for options');
-                    end
-                    GameTooltip:Show();
-                end);
-                legendEntry:SetScript('OnLeave', function() GameTooltip:Hide(); end);
-                legendEntry:SetScript('OnMouseUp', function(_, button)
-                    if button ~= 'RightButton' or not self:HasLegendMenu(legendEntry.addonName) then return; end
-
-                    MenuUtil.CreateContextMenu(legendEntry, function(_, rootDescription)
-                        self:CreateLegendMenu(rootDescription, legendEntry.addonName, legendEntry.title);
-                    end);
-                end);
-            end
-            legendEntry.title = entry.title;
-            legendEntry.addonName = entry.key;
-            legendEntry.Swatch:SetColorTexture(entry.color[1], entry.color[2], entry.color[3], 1);
-            legendEntry.Text:SetText(entry.title);
-            legendEntry:SetPoint('TOPLEFT', self.Plot, 'TOPRIGHT', 12, -(index - 1) * LEGEND_ENTRY_HEIGHT);
-            legendEntry:Show();
+            table.sort(held, function(a, b) return order[a.key] < order[b.key]; end);
+            entries = held;
         end
+        order = {};
+        for index, entry in ipairs(entries) do
+            order[entry.key] = index;
+        end
+        state.legendOrder = order;
+
+        -- rebuilding the list is costly with many addons, and most redraws don't change it
+        local parts = {};
+        for _, entry in ipairs(entries) do
+            t_insert(parts, ('%s%s%s%s'):format(entry.key, tostring(entry.isShown), tostring(entry.color), entry.warning or ''));
+        end
+        local signature = table.concat(parts, '');
+        if signature == state.legendSignature then return; end
+        state.legendSignature = signature;
+
+        local scrollBox = self.Legend.ScrollBox;
+        scrollBox:SetDataProvider(CreateDataProvider(entries), ScrollBoxConstants.RetainScrollPosition);
+        -- the buttons were acquired again; give the one under the cursor its highlight and tooltip back
+        scrollBox:ForEachFrame(function(frame)
+            if frame:IsMouseOver() then
+                self:OnLegendEntryEnter(frame);
+            end
+        end);
+    end
+
+    --- @param button Button
+    --- @param entry NAP_GraphLegendEntry
+    function graphFrame:InitLegendEntry(button, entry)
+        if not button.Swatch then
+            button:RegisterForClicks('LeftButtonUp', 'RightButtonUp');
+            local swatch = button:CreateTexture(nil, 'ARTWORK');
+            swatch:SetSize(12, 3);
+            swatch:SetPoint('LEFT', 4, 0);
+            button.Swatch = swatch;
+            local text = button:CreateFontString(nil, 'ARTWORK', 'GameFontHighlightSmall');
+            text:SetPoint('LEFT', swatch, 'RIGHT', 6, 0);
+            text:SetPoint('RIGHT', -2, 0);
+            text:SetJustifyH('LEFT');
+            text:SetWordWrap(false);
+            button.Text = text;
+            local highlight = button:CreateTexture(nil, 'HIGHLIGHT');
+            highlight:SetAllPoints();
+            highlight:SetColorTexture(1, 1, 1, 0.08);
+            button:SetScript('OnEnter', function(entryButton) self:OnLegendEntryEnter(entryButton); end);
+            button:SetScript('OnLeave', function() self:OnLegendEntryLeave(); end);
+            button:SetScript('OnClick', function(entryButton, mouseButton) self:OnLegendEntryClick(entryButton, mouseButton); end);
+        end
+        button.entry = entry;
+        local color = entry.color;
+        if entry.isShown and color then
+            button.Swatch:SetColorTexture(color[1], color[2], color[3], 1);
+            button.Text:SetText(entry.warning and (entry.title .. ' ' .. WARNING_MARKUP) or entry.title);
+        else
+            button.Swatch:SetColorTexture(0.5, 0.5, 0.5, 0.3);
+            button.Text:SetText(DISABLED_FONT_COLOR:WrapTextInColorCode(stripColors(entry.title)));
+        end
+    end
+
+    --- @param button Button
+    function graphFrame:OnLegendEntryEnter(button)
+        local entry = button.entry;
+        state.highlightKey = entry.key;
+        self:DrawLines();
+
+        GameTooltip:SetOwner(button, 'ANCHOR_LEFT');
+        GameTooltip:AddLine(entry.title);
+        if entry.isAddon and NAP.addons[entry.key] then
+            GameTooltip:AddLine(entry.key, 1, 1, 1);
+        end
+        if entry.isShown and entry.warning then
+            GameTooltip:AddLine(WARNING_MARKUP .. ' ' .. entry.warning, 1, 1, 1, true);
+        end
+        local shownAddons = state.rendered and state.rendered.addonKeys or {};
+        if entry.isAddon and not entry.isShown and #shownAddons >= MAX_SERIES then
+            GameTooltip_AddErrorLine(GameTooltip, MANY_LINES_WARNING);
+        end
+        if FPS_SERIES_KEY ~= entry.key then
+            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. (entry.isShown and ' to hide' or ' to show'));
+        end
+        if self:HasLegendMenu(entry.key) then
+            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('right', 18) .. ' for options');
+        end
+        GameTooltip:Show();
+    end
+
+    function graphFrame:OnLegendEntryLeave()
+        state.highlightKey = nil;
+        self:DrawLines();
+        GameTooltip:Hide();
+    end
+
+    --- @param button Button
+    --- @param mouseButton string
+    function graphFrame:OnLegendEntryClick(button, mouseButton)
+        local entry = button.entry;
+        if mouseButton == 'RightButton' then
+            if not self:HasLegendMenu(entry.key) then return; end
+            MenuUtil.CreateContextMenu(button, function(_, rootDescription)
+                self:CreateLegendMenu(rootDescription, entry.key, entry.title);
+            end);
+
+            return;
+        end
+        self:ToggleLine(entry.key);
+    end
+
+    --- Shows or hides a line. For an addon, this pins or unpins it, and turns the automatic selection off: the addons shown at that moment stay, as pins.
+    --- @param key string
+    function graphFrame:ToggleLine(key)
+        local db = NAP.db;
+        if TOTAL_KEY == key then
+            db.graphShowTotal = not db.graphShowTotal;
+        elseif SELECTION_TOTAL_KEY == key then
+            db.graphShowSelectionTotal = not db.graphShowSelectionTotal;
+        elseif FRAME_TIME_SERIES_KEY == key then
+            if db.graphFramerateMode then
+                hideFramerate();
+            else
+                db.graphFramerateMode = state.lastFramerateMode;
+            end
+        elseif BUDGET_SERIES_KEY == key then
+            db.graphShowBudgetLine = not db.graphShowBudgetLine;
+        elseif FPS_SERIES_KEY == key then
+            return;
+        else
+            if db.graphAddonSelection ~= SELECTION_MANUAL then
+                for _, addonName in ipairs(state.rendered and state.rendered.addonKeys or {}) do
+                    db.graphAddons[addonName] = true;
+                end
+                db.graphAddonSelection = SELECTION_MANUAL;
+            end
+            db.graphAddons[key] = not db.graphAddons[key] or nil;
+            state.lastAutoRank = 0;
+        end
+        self:Redraw(true);
     end
 
     --- @param key string
@@ -1199,7 +1691,7 @@ function NAP:InitGraphFrame()
         rootDescription:CreateTitle(title);
         if FRAME_TIME_SERIES_KEY == key then
             rootDescription:CreateButton('Hide Framerate', function()
-                NAP.db.graphFramerateMode = nil;
+                hideFramerate();
                 self:Redraw(true);
             end);
 
@@ -1222,6 +1714,14 @@ function NAP:InitGraphFrame()
 
             return;
         end
+        if SELECTION_TOTAL_KEY == key then
+            rootDescription:CreateButton('Hide Selection Total', function()
+                NAP.db.graphShowSelectionTotal = false;
+                self:Redraw(true);
+            end);
+
+            return;
+        end
 
         local isPinned = NAP.db.graphAddons[key];
         local pin = rootDescription:CreateButton(isPinned and 'Unpin' or 'Pin', function()
@@ -1232,14 +1732,14 @@ function NAP:InitGraphFrame()
         if isPinned then
             pin:SetTitleAndTextTooltip('Unpin', 'Show this addon only while it\'s in the top 5, or when All Addons is checked.');
         else
-            pin:SetTitleAndTextTooltip('Pin', 'Always show this addon in the graph.');
-            local pinnedCount = 0;
-            for addonName in pairs(self:GetAddonUsage()) do
-                if NAP.db.graphAddons[addonName] then pinnedCount = pinnedCount + 1; end
-            end
-            if pinnedCount >= MAX_SERIES - 1 then
-                pin:SetEnabled(false);
-            end
+            local shownAddons = state.rendered and state.rendered.addonKeys or {};
+            pin:SetTooltip(function(tooltip)
+                GameTooltip_SetTitle(tooltip, 'Pin');
+                GameTooltip_AddNormalLine(tooltip, 'Always show this addon in the graph.');
+                if #shownAddons >= MAX_SERIES and not tContains(shownAddons, key) then
+                    GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING);
+                end
+            end);
         end
 
         local excludeText = 'Exclude from list and totals';
@@ -1260,8 +1760,7 @@ function NAP:InitGraphFrame()
         self.xLabelPool:ReleaseAll();
         self.fpsLabelPool:ReleaseAll();
         self.FpsUnitLabel:Hide();
-        self.legendPool:ReleaseAll();
-        self.LegendMoreText:SetText('');
+        self:UpdateLegend({});
         self.MessageText:SetText(text);
         self.MessageText:Show();
         self.ActiveModeButton:SetShown(showActiveModeButton);
@@ -1280,8 +1779,10 @@ function NAP:InitGraphFrame()
 
     --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
     function graphFrame:OnSnapshotGraphReady(snapshot)
-        if state.range.type == RANGE_TYPE_SNAPSHOT and state.range.snapshot == snapshot then
+        if state.range.snapshot == snapshot then
             self:Redraw(true);
+        elseif state.rangeGroup ~= RANGE_GROUP_TIME then
+            self:ApplyRange(); -- "Last Encounter" or "Last Combat" may move on to it
         end
     end
 
@@ -1301,6 +1802,8 @@ function NAP:InitGraphFrame()
         if state.resizedAt and now - state.resizedAt >= RESIZE_REDRAW_DELAY then
             state.resizedAt = nil;
             frame:Redraw(true);
+        elseif state.isLegendHeld and not frame.Legend:IsMouseOver() then
+            frame:UpdateLegend(state.legendEntries); -- sorted again, now the cursor left
         elseif state.isCatchingUp and state.range.type == RANGE_TYPE_TIME then
             frame:Redraw(true);
         elseif state.range.type == RANGE_TYPE_TIME and not NAP.frozenAt and not state.pausedAt and now - state.lastRedraw >= MIN_REDRAW_INTERVAL then
@@ -1328,6 +1831,7 @@ function NAP:InitGraphFrame()
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAddonUsage');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAutoAddons');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateLegend');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'DrawLines');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateXLabels');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateHover');
     end

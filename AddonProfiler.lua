@@ -160,6 +160,31 @@ function NAP:Init()
     RunNextFrame(checkProfilingEnabled);
 end
 
+--- @param button "left"|"middle"|"right"
+--- @param size number? # target height
+--- @return string
+function NAP:MakeMouseClickMarkup(button, size)
+    local file = [[Interface\Addons\!!AddonProfiler\media\mouse-buttons]];
+    size = size or 18;
+    local buttonIndex;
+    if button == 'left' then buttonIndex = 1;
+    elseif button == 'middle' then buttonIndex = 2;
+    elseif button == 'right' then buttonIndex = 3;
+    else error('Incorrect button passed')
+    end
+
+    local segWidth = 22;
+    local fileHeight, fileWidth = 28, segWidth * 3;
+    local height = size;
+    local width = (segWidth / fileHeight) * size;
+    local top, bottom = 0, fileHeight
+    local left = segWidth * (buttonIndex - 1);
+    local right = segWidth * buttonIndex;
+    local xOffset, yOffset = 0, 0;
+
+    return ("|T%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d|t"):format(file, height, width, xOffset, yOffset, fileWidth, fileHeight, left, right, top, bottom);
+end
+
 function NAP:Print(...)
     print('|cff33ff99NumyAddonProfiler|r:', ...);
 end
@@ -299,6 +324,7 @@ function NAP:InitDB()
         graphType = 'average',
         graphTimeRange = 60,
         graphShowTotal = true,
+        graphShowSelectionTotal = true,
         --- @type 'ms'|'separate'|nil # nil hides the framerate line
         graphFramerateMode = nil,
         graphShowBudgetLine = true,
@@ -557,6 +583,7 @@ function NAP:InitMinimapButton()
     local dataObject;
     dataObject = LibStub('LibDataBroker-1.1'):NewDataObject(
         name,
+        --- @diagnostic disable-next-line: inject-field
         {
             type = 'launcher',
             text = 'Addon Profiler',
@@ -571,6 +598,8 @@ function NAP:InitMinimapButton()
                 end
                 if button == 'LeftButton' then
                     self:ToggleFrame();
+                elseif button == 'MiddleButton' then
+                    self:ToggleGraphFrame();
                 else
                     if self:IsLogging() then
                         self:DisableLogging();
@@ -583,8 +612,9 @@ function NAP:InitMinimapButton()
                 tooltip:AddLine('Addon Profiler ' .. (
                     self:IsLogging() and GREEN_FONT_COLOR:WrapTextInColorCode("enabled") or RED_FONT_COLOR:WrapTextInColorCode("disabled")
                 ))
-                tooltip:AddLine(CreateAtlasMarkup('NPE_LeftClick', 18, 18) .. ' to toggle the UI')
-                tooltip:AddLine(CreateAtlasMarkup('NPE_RightClick', 18, 18) .. ' to toggle logging')
+                tooltip:AddLine(NAP:MakeMouseClickMarkup('left', 18) .. ' to toggle the UI');
+                tooltip:AddLine(NAP:MakeMouseClickMarkup('right', 18) .. ' to toggle logging');
+                tooltip:AddLine(NAP:MakeMouseClickMarkup('middle', 18) .. ' to toggle the Graph');
                 tooltip:AddLine('|cffeda55fShift-Click|r to hide this button. (|cffeda55f/nap minimap|r to restore)');
             end,
         }
@@ -598,6 +628,8 @@ do
     _G.NumyAddonProfiler_OnAddonCompartmentClick = function(_, mouseButton)
         if mouseButton == 'LeftButton' then
             NAP:ToggleFrame();
+        elseif mouseButton == 'MiddleButton' then
+            NAP:ToggleGraphFrame();
         else
             if NAP:IsLogging() then
                 NAP:DisableLogging();
@@ -611,8 +643,9 @@ do
         GameTooltip:AddLine('Addon Profiler ' .. (
             NAP:IsLogging() and GREEN_FONT_COLOR:WrapTextInColorCode("enabled") or RED_FONT_COLOR:WrapTextInColorCode("disabled")
         ));
-        GameTooltip:AddLine(CreateAtlasMarkup('NPE_LeftClick', 18, 18) .. ' to toggle the UI');
-        GameTooltip:AddLine(CreateAtlasMarkup('NPE_RightClick', 18, 18) .. ' to toggle logging');
+        GameTooltip:AddLine(NAP:MakeMouseClickMarkup('left', 18) .. ' to toggle the UI');
+        GameTooltip:AddLine(NAP:MakeMouseClickMarkup('right', 18) .. ' to toggle logging');
+        GameTooltip:AddLine(NAP:MakeMouseClickMarkup('middle', 18) .. ' to toggle the Graph');
         GameTooltip:Show();
     end
     _G.NumyAddonProfiler_OnAddonCompartmentLeave = function()

@@ -224,6 +224,7 @@ function NAP:LOADING_SCREEN_ENABLED()
 end
 
 function NAP:LOADING_SCREEN_DISABLED()
+    self:StartGraphAfterLoadingScreen();
     -- GetTime() is when the current frame started, and the frame that ends a loading screen can last several seconds
     RunNextFrame(function()
         self.budgetAlertsSuppressedUntil = GetTime() + BUDGET_ALERT_LOADING_SCREEN_GRACE;

@@ -490,8 +490,8 @@ function NAP:InitUI()
                 local headers = self.Headers
                 headers:LayoutColumns(self.activeColumns)
 
-                local RightClickAtlasMarkup = CreateAtlasMarkup('NPE_RightClick', 18, 18);
-                local LeftClickAtlasMarkup = CreateAtlasMarkup('NPE_LeftClick', 18, 18);
+                local RightClickAtlasMarkup = NAP:MakeMouseClickMarkup('right', 18);
+                local LeftClickAtlasMarkup = NAP:MakeMouseClickMarkup('left', 18);
 
                 --- @type FramePool<BUTTON,ColumnDisplayButtonTemplate>
                 local headerPool = headers.columnHeaders
@@ -609,7 +609,7 @@ function NAP:InitUI()
             settings:HookScript("OnEnter", function()
                 GameTooltip:SetOwner(settings, "ANCHOR_TOPRIGHT");
                 GameTooltip:SetText("Settings");
-                GameTooltip_AddInstructionLine(GameTooltip, CreateAtlasMarkup('NPE_LeftClick', 18, 18) .. " to open settings");
+                GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. " to open settings");
                 GameTooltip:Show();
             end);
             settings:HookScript("OnLeave", function()
@@ -1059,8 +1059,8 @@ function NAP:InitUI()
                         return
                     end
 
-                    GameTooltip_AddInstructionLine(GameTooltip, "SHIFT+" .. CreateAtlasMarkup('NPE_LeftClick', 18, 18) .. " to pin/unpin this addon");
-                    GameTooltip_AddInstructionLine(GameTooltip, CreateAtlasMarkup('NPE_RightClick', 18, 18) .. " for options");
+                    GameTooltip_AddInstructionLine(GameTooltip, "SHIFT+" .. NAP:MakeMouseClickMarkup('left', 18) .. " to pin/unpin this addon");
+                    GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('right', 18) .. " for options");
 
                     GameTooltip:Show()
                 end

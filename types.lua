@@ -110,6 +110,13 @@
 --- @field bucket NAP_Bucket? # live bins only; the last bucket that was processed
 --- @field tickIndex number? # live bins only; the last tick that was processed in that bucket
 --- @field prunedUntil number? # live bins only
+--- @field selection string[]? # the addons added up frame by frame into the Selection Total
+--- @field selectionKey string? # GetGraphSelectionKey of selection
+--- @field selectionPending boolean? # snapshot bins whose Selection Total is still being added up
+--- @field selectionJob table? # snapshot bins only; identifies the running BuildGraphSelection
+--- @field selectionUnavailable boolean? # snapshot bins whose frames are no longer in memory
+--- @field selectionBucket NAP_Bucket? # live bins only; where a new selection is being added up, until it caught up
+--- @field selectionTickIndex number? # live bins only; the last frame of selectionBucket that was added up
 
 --- @class NAP_GraphSeries
 --- @field key string # addonName, or a special key for the total or the framerate
@@ -130,3 +137,18 @@
 --- @field timeText fun(bin: number): string
 --- @field budgetText string? # the frame budget or FPS target line
 --- @field note string?
+--- @field lines { key: string, color: number[], points: number[][] }[] # in drawing order
+--- @field drawnKeys table<string, true> # the keys with at least one line
+--- @field addonKeys string[] # the addon lines
+--- @field selectionSums table<number, number>? # bin -> ms
+--- @field selectionPeaks table<number, number>? # bin -> ms; exact, or an upper bound when selectionNote is set
+--- @field selectionNote string? # why the Selection Total peaks are an upper bound
+--- @field selectionPeaksAreEstimate boolean? # the Selection Total peaks are an upper bound
+
+--- @class NAP_GraphLegendEntry
+--- @field key string
+--- @field title string
+--- @field color number[]?
+--- @field isShown boolean # the line is in the graph, or for the totals, framerate and budget: the setting is on
+--- @field isAddon boolean
+--- @field warning string?

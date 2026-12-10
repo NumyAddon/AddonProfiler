@@ -30,6 +30,7 @@ local MIN_FRAME_HEIGHT = 340; -- a legend of MAX_SERIES entries without scrollin
 
 local GRAPH_TYPE_AVERAGE = 'average';
 local GRAPH_TYPE_PEAK = 'peak';
+local GRAPH_TYPE_COMBINED = 'combined';
 local GRAPH_TYPE_SHARE = 'share';
 local GRAPH_TYPE_FPS = 'fps';
 
@@ -48,19 +49,31 @@ local FRAME_TIME_SERIES_KEY = NAP.GRAPH_FRAME_TIME_KEY;
 local FRAMERATE_MODE_MS = 'ms'; -- the framerate line as ms per frame, on the CPU time scale
 local FRAMERATE_MODE_SEPARATE = 'separate'; -- the framerate line as plain FPS, on its own scale
 
---- @type table<string, { title: string, unit: string, tooltip: string, minYMax: number }>
+--- @type table<string, { title: string, option: string?, unit: string, tooltip: string, minYMax: number, isCpuTime: boolean? }>
 local GRAPH_TYPES = {
     [GRAPH_TYPE_AVERAGE] = {
-        title = 'CPU Time per Frame',
+        title = 'CPU Time (Average)',
+        option = 'Average',
         unit = 'ms',
         tooltip = 'Average CPU time per frame, for each point in time.',
         minYMax = 0.1,
+        isCpuTime = true,
     },
     [GRAPH_TYPE_PEAK] = {
-        title = 'Peak CPU Time',
+        title = 'CPU Time (Peak)',
+        option = 'Peak',
         unit = 'ms',
         tooltip = 'The slowest single frame, for each point in time. Use this to find out when a spike happened.',
         minYMax = 0.1,
+        isCpuTime = true,
+    },
+    [GRAPH_TYPE_COMBINED] = {
+        title = 'CPU Time (Average & Peak)',
+        option = 'Average & Peak',
+        unit = 'ms',
+        tooltip = 'The average and the slowest single frame together, for each point in time. The fainter line of each pair is the peak.',
+        minYMax = 0.1,
+        isCpuTime = true,
     },
     [GRAPH_TYPE_SHARE] = {
         title = 'Share of Addon CPU',
@@ -75,7 +88,8 @@ local GRAPH_TYPES = {
         minYMax = 10,
     },
 };
-local GRAPH_TYPE_ORDER = { GRAPH_TYPE_AVERAGE, GRAPH_TYPE_PEAK, GRAPH_TYPE_SHARE, GRAPH_TYPE_FPS };
+local CPU_TIME_GRAPH_TYPES = { GRAPH_TYPE_AVERAGE, GRAPH_TYPE_PEAK, GRAPH_TYPE_COMBINED };
+local GRAPH_TYPE_ORDER = { GRAPH_TYPE_SHARE, GRAPH_TYPE_FPS };
 
 -- Okabe-Ito colours that read well on a dark background, plus 3 extra
 local SERIES_COLORS = {
@@ -97,9 +111,10 @@ local BUDGET_COLOR = { 1, 0.25, 0.25, 0.8 };
 local BUDGET_SERIES_KEY = '\00budget\00';
 local SELECTION_TOTAL_KEY = NAP.GRAPH_SELECTION_TOTAL_KEY;
 local SELECTION_TOTAL_COLOR = { 1, 0.82, 0.5, 1 };
-local DIMMED_ALPHA = 0.2; -- the other lines, while a legend entry is hovered
+local DIMMED_ALPHA = 0.2;
+local PEAK_LINE_ALPHA = 0.5;
 local WARNING_MARKUP = CreateSimpleTextureMarkup('Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew', 14, 14);
-local MANY_LINES_WARNING = ('More than %d addons make each redraw slower.'):format(MAX_SERIES);
+local MANY_LINES_WARNING = 'More than %d addons make each redraw slower.';
 local SELECTION_PENDING_NOTE = 'The peaks of the Selection Total are being added up frame by frame. Until then, they\'re an estimate.';
 local SELECTION_ESTIMATE_NOTE = 'The frames of this fight are no longer in memory, so the peaks of the Selection Total are an estimate.';
 
@@ -172,6 +187,8 @@ local state = {
     isCatchingUp = false, -- the live bins are being rebuilt over several frames
     --- @type number? # GetTime() the live graph is held at
     pausedAt = nil,
+    --- @type NAP_Bucket[]? # the frames when it was paused; kept while paused, so purging or resetting doesn't take them away
+    pausedBuckets = nil,
     --- @type NAP_GraphRendered?
     rendered = nil,
     --- @type string? # the line of the hovered legend entry
@@ -358,8 +375,7 @@ function NAP:InitGraphFrame()
         playButton:SetScript('OnMouseDown', function() playIcon:SetPoint('CENTER', -2, -2); end);
         playButton:SetScript('OnMouseUp', function() playIcon:SetPoint('CENTER', 0, 0); end);
         playButton:SetScript('OnClick', function()
-            state.pausedAt = not state.pausedAt and GetTime() or nil;
-            playButton:UpdateIcon();
+            graphFrame:SetPausedAt(not state.pausedAt and GetTime() or nil);
             graphFrame:Redraw(true);
             if GameTooltip:IsOwned(playButton) then
                 playButton:GetScript('OnEnter')(playButton);
@@ -392,7 +408,7 @@ function NAP:InitGraphFrame()
             if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -1, -1); end
         end);
         refreshButton:SetScript('OnClick', function()
-            state.pausedAt = GetTime();
+            graphFrame:SetPausedAt(GetTime());
             graphFrame:Redraw(true);
         end);
         playButton:UpdateIcon();
@@ -636,12 +652,29 @@ function NAP:InitGraphFrame()
         typeDropdown:SetWidth(180);
         typeDropdown:EnableMouseWheel(true);
         --- @param rootDescription RootMenuDescriptionProxy
+        typeDropdown:SetSelectionText(function() return GRAPH_TYPES[self.db.graphType].title; end);
         typeDropdown:SetupMenu(function(_, rootDescription)
             rootDescription:CreateTitle('Graph');
             local function isSelected(graphType) return self.db.graphType == graphType; end
             local function setSelected(graphType)
                 self.db.graphType = graphType;
+                if GRAPH_TYPES[graphType].isCpuTime then
+                    self.db.graphCpuTimeType = graphType;
+                end
                 graphFrame:Redraw(true);
+            end
+            local cpuTime = rootDescription:CreateRadio(
+                'CPU Time',
+                function() return GRAPH_TYPES[self.db.graphType].isCpuTime or false; end,
+                function() setSelected(GRAPH_TYPES[self.db.graphCpuTimeType] and self.db.graphCpuTimeType or GRAPH_TYPE_AVERAGE); end
+            );
+            cpuTime:SetTitleAndTextTooltip('CPU Time', 'CPU time per frame: the average, the peak, or both.');
+            cpuTime:SetSelectionIgnored(); -- its options are picked, also with the mouse wheel
+            cpuTime:SetShouldRespondIfSubmenu(true); -- clicking it closes the menu, like the other graphs
+            for _, graphType in ipairs(CPU_TIME_GRAPH_TYPES) do
+                local info = GRAPH_TYPES[graphType];
+                local radio = cpuTime:CreateRadio(info.option, isSelected, setSelected, graphType);
+                radio:SetTitleAndTextTooltip(info.title, info.tooltip);
             end
             for _, graphType in ipairs(GRAPH_TYPE_ORDER) do
                 local info = GRAPH_TYPES[graphType];
@@ -809,10 +842,10 @@ function NAP:InitGraphFrame()
             local selectionTotal = rootDescription:CreateCheckbox(NAP:GetAddonTitle(SELECTION_TOTAL_KEY), isSelectionTotalSelected, toggleSelectionTotal);
             selectionTotal:SetTitleAndTextTooltip('Selection Total', 'The addons shown in the graph combined.');
             local framerateMs = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (as ms)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_MS);
-            framerateMs:SetTitleAndTextTooltip('Framerate (as ms)', 'Show how long each frame took, on the same scale as the CPU time, with the matching FPS on the right. A higher line means a lower framerate; above the budget line, you\'re below your FPS target. On the Peak CPU Time graph, this is the slowest frame. Not shown on the Share of Addon CPU graph.');
+            framerateMs:SetTitleAndTextTooltip('Framerate (as ms)', 'Show how long each frame took, on the same scale as the CPU time, with the matching FPS on the right. A higher line means a lower framerate; above the budget line, you\'re below your FPS target. On the Peak graph, this is the slowest frame. Not shown on the Share of Addon CPU graph.');
             framerateMs:SetEnabled(self.db.graphType ~= GRAPH_TYPE_SHARE);
             local framerateSeparate = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (separated)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_SEPARATE);
-            framerateSeparate:SetTitleAndTextTooltip('Framerate (separated)', 'Show the frames per second, on its own scale on the right. A higher line means a higher framerate; it doesn\'t line up with the budget line. On the Peak CPU Time graph, this is the lowest FPS. Not shown on the Share of Addon CPU graph.');
+            framerateSeparate:SetTitleAndTextTooltip('Framerate (separated)', 'Show the frames per second, on its own scale on the right. A higher line means a higher framerate; it doesn\'t line up with the budget line. On the Peak graph, this is the lowest FPS. Not shown on the Share of Addon CPU graph.');
             framerateSeparate:SetEnabled(self.db.graphType ~= GRAPH_TYPE_SHARE);
             local top = rootDescription:CreateCheckbox(('Top %d'):format(AUTO_TOP_COUNT), isSelectionSelected, toggleSelection, SELECTION_TOP);
             top:SetTitleAndTextTooltip(('Top %d'):format(AUTO_TOP_COUNT), ('Also show the %d addons that used the most CPU time in the shown range, next to the pinned addons.'):format(AUTO_TOP_COUNT));
@@ -847,8 +880,9 @@ function NAP:InitGraphFrame()
                 checkbox:SetTooltip(function(tooltip)
                     GameTooltip_SetTitle(tooltip, title);
                     GameTooltip_AddNormalLine(tooltip, 'Pin this addon, so it is always shown.');
-                    if #shownAddons >= MAX_SERIES and not tContains(shownAddons, addonName) then
-                        GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING);
+                    local maxSeries = graphFrame:GetMaxAddonLines();
+                    if #shownAddons >= maxSeries and not tContains(shownAddons, addonName) then
+                        GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING:format(maxSeries));
                     end
                 end);
             end
@@ -893,6 +927,17 @@ function NAP:InitGraphFrame()
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateXLabels');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateHover');
     end
+end
+
+--- Holds the live graph at pausedAt, or lets it move on again with nil
+--- @param pausedAt number?
+function graphFrame:SetPausedAt(pausedAt)
+    state.pausedAt = pausedAt;
+    state.pausedBuckets = pausedAt and CopyTable(NAP.snapshots.buckets, true) or nil;
+    if state.live then -- carries on from the frames it has
+        state.live.buckets = state.pausedBuckets or NAP.snapshots.buckets;
+    end
+    self.PlayButton:UpdateIcon();
 end
 
 --- @return number # the time the live graph ends at
@@ -1076,7 +1121,8 @@ end
 --- @return boolean isComplete # false while a rebuild is still catching up
 function graphFrame:UpdateLiveBins()
     local isComplete;
-    state.live, isComplete = NAP:UpdateGraphLiveBins(state.live, state.range.timeRange, self:GetNow(), state.liveSelection);
+    local buckets = state.pausedBuckets or NAP.snapshots.buckets;
+    state.live, isComplete = NAP:UpdateGraphLiveBins(state.live, buckets, state.range.timeRange, self:GetNow(), state.liveSelection);
 
     return isComplete;
 end
@@ -1128,6 +1174,11 @@ function graphFrame:GetAutoAddons(usage, now, force)
     return current;
 end
 
+--- @return number # the shown addons above which more make each redraw slower
+function graphFrame:GetMaxAddonLines()
+    return MAX_SERIES * (NAP.db.graphType == GRAPH_TYPE_COMBINED and 0.5 or 1);
+end
+
 --- @param force boolean? # redraw even if no new bin completed
 function graphFrame:Redraw(force)
     if not self:IsShown() then return; end
@@ -1144,8 +1195,10 @@ function graphFrame:Redraw(force)
 
         return;
     end
-    if state.liveSelection and (graphType ~= GRAPH_TYPE_PEAK or not NAP.db.graphShowSelectionTotal) then
-        state.liveSelection = nil; -- only the Peak graph needs the frame by frame sum
+    local isCombined = graphType == GRAPH_TYPE_COMBINED;
+    local showsPeaks = graphType == GRAPH_TYPE_PEAK or isCombined;
+    if state.liveSelection and (not showsPeaks or not NAP.db.graphShowSelectionTotal) then
+        state.liveSelection = nil; -- only the peaks need the frame by frame sum
     end
     if isLive then
         state.isCatchingUp = not self:UpdateLiveBins();
@@ -1261,10 +1314,10 @@ function graphFrame:Redraw(force)
         end
         local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
         local function isExact() return bins.selectionKey == selectionKey and not bins.selectionPending; end
-        if graphType == GRAPH_TYPE_PEAK and not isExact() then
+        if showsPeaks and not isExact() then
             selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
         end
-        if isExact() then -- also when it finished right away
+        if isExact() then
             selectionPeaks = bins.peak[SELECTION_TOTAL_KEY] or {};
             selectionNote = nil;
         else
@@ -1286,53 +1339,69 @@ function graphFrame:Redraw(force)
         else
             sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
         end
-        local values = {};
+        -- on the Average & Peak graph, values are the averages, and peakValues the peaks
+        local values, peakValues = {}, isCombined and {} or nil;
         for bin = firstBin, lastBin do
             local frameCount = frames[bin];
-            local value;
+            local value, peakValue;
             if frameCount then
+                local average, peak;
                 if FRAME_TIME_SERIES_KEY == key then
-                    local seconds, intervalCount = frameTime[bin], intervals[bin];
-                    if not isFramerateCoupled then -- plain FPS; the lowest in a bin on the Peak graph
-                        if graphType == GRAPH_TYPE_PEAK then
-                            value = maxInterval[bin] and maxInterval[bin] > 0 and 1 / maxInterval[bin] or nil;
-                        elseif seconds and intervalCount and seconds > 0 then
-                            value = intervalCount / seconds;
-                        end
-                    elseif graphType == GRAPH_TYPE_PEAK then
-                        value = maxInterval[bin] and maxInterval[bin] * 1000 or nil;
-                    elseif seconds and intervalCount and intervalCount > 0 then
-                        value = seconds * 1000 / intervalCount;
+                    local seconds, intervalCount, slowest = frameTime[bin], intervals[bin], maxInterval[bin];
+                    if not isFramerateCoupled then -- plain FPS; its peak is the lowest
+                        average = seconds and intervalCount and seconds > 0 and intervalCount / seconds or nil;
+                        peak = slowest and slowest > 0 and 1 / slowest or nil;
+                    else
+                        average = seconds and intervalCount and intervalCount > 0 and seconds * 1000 / intervalCount or nil;
+                        peak = slowest and slowest * 1000 or nil;
                     end
                 elseif graphType == GRAPH_TYPE_FPS then
                     local seconds = frameTime[bin];
-                    value = seconds and seconds > 0 and (intervals[bin] or 0) / seconds or nil;
-                elseif graphType == GRAPH_TYPE_AVERAGE then
-                    value = (sums[bin] or 0) / frameCount;
-                elseif graphType == GRAPH_TYPE_PEAK then
-                    value = peaks[bin] or 0;
-                else
+                    average = seconds and seconds > 0 and (intervals[bin] or 0) / seconds or nil;
+                elseif graphType == GRAPH_TYPE_SHARE then
                     local total = totalSums[bin] or 0;
-                    value = total > 0 and math_min(100, (sums[bin] or 0) / total * 100) or 0;
+                    average = total > 0 and math_min(100, (sums[bin] or 0) / total * 100) or 0;
+                else
+                    average, peak = (sums[bin] or 0) / frameCount, peaks[bin] or 0;
+                end
+                if isCombined then
+                    value, peakValue = average, peak;
+                elseif graphType == GRAPH_TYPE_PEAK then
+                    value = peak;
+                else
+                    value = average;
                 end
             end
             values[bin] = value;
+            if peakValues then
+                peakValues[bin] = peakValue;
+            end
+            local highest = math_max(value or 0, peakValue or 0);
             if FRAME_TIME_SERIES_KEY == key and not isFramerateCoupled then
-                if value and value > maxFps then
-                    maxFps = value;
+                if highest > maxFps then
+                    maxFps = highest;
                 end
-            elseif value and value > maxValue then
-                maxValue = value;
+            elseif highest > maxValue then
+                maxValue = highest;
             end
         end
-        t_insert(series, { key = key, title = NAP:GetAddonTitle(key, bins.titles), color = colors[key], values = values });
+        local color = colors[key];
+        t_insert(series, {
+            key = key,
+            title = NAP:GetAddonTitle(key, bins.titles),
+            color = color,
+            values = values,
+            peakValues = peakValues,
+            -- the style of the peak line, next to the average line of the same colour
+            peakColor = peakValues and { color[1], color[2], color[3], (color[4] or 1) * PEAK_LINE_ALPHA } or nil,
+        });
     end
 
     -- the frame budget, or the FPS target; the FPS target is always kept in view
     local budgetValue, budgetTitle;
     local fpsTarget = NAP:GetFpsTarget();
     local showBudget = NAP.db.graphShowBudgetLine;
-    if graphType == GRAPH_TYPE_AVERAGE or graphType == GRAPH_TYPE_PEAK then
+    if typeInfo.isCpuTime then
         budgetTitle = ('Frame budget (%d FPS)'):format(fpsTarget);
         budgetValue = showBudget and NAP:GetFrameBudgetMs() or nil;
     elseif graphType == GRAPH_TYPE_FPS then
@@ -1406,22 +1475,26 @@ function graphFrame:Redraw(force)
     local maxGapBins = math_max(1, math_floor(5 / binSeconds));
     for index = #series, 1, -1 do
         local entry = series[index];
-        local points, lastValueBin;
-        for bin = firstBin, lastBin + 1 do
-            local value = bin <= lastBin and entry.values[bin] or nil;
-            if points and (not value and bin - lastValueBin > maxGapBins or bin > lastBin) then
-                if not points[2] then
-                    local x, y = points[1][1], points[1][2];
-                    points = { { math_max(xMin, x - dashHalfWidth), y }, { math_min(xMax, x + dashHalfWidth), y } };
+        -- the peak line first, so the average line is drawn over it
+        for _, values in ipairs(entry.peakValues and { entry.peakValues, entry.values } or { entry.values }) do
+            local color = values == entry.peakValues and entry.peakColor or entry.color;
+            local points, lastValueBin;
+            for bin = firstBin, lastBin + 1 do
+                local value = bin <= lastBin and values[bin] or nil;
+                if points and (not value and bin - lastValueBin > maxGapBins or bin > lastBin) then
+                    if not points[2] then
+                        local x, y = points[1][1], points[1][2];
+                        points = { { math_max(xMin, x - dashHalfWidth), y }, { math_min(xMax, x + dashHalfWidth), y } };
+                    end
+                    t_insert(lines, { key = entry.key, color = color, points = points });
+                    drawnKeys[entry.key] = true;
+                    points = nil;
                 end
-                t_insert(lines, { key = entry.key, color = entry.color, points = points });
-                drawnKeys[entry.key] = true;
-                points = nil;
-            end
-            if value then
-                points = points or {};
-                t_insert(points, { xOfBin(bin), math_min(value * (entry.scale or 1), state.yMax) });
-                lastValueBin = bin;
+                if value then
+                    points = points or {};
+                    t_insert(points, { xOfBin(bin), math_min(value * (entry.scale or 1), state.yMax) });
+                    lastValueBin = bin;
+                end
             end
         end
     end
@@ -1473,15 +1546,14 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     end
     local snapshot = state.range.snapshot;
     if snapshot and bins.selectionKey ~= selectionKey and not bins.selectionUnavailable then
-        local isStarting = true;
-        local started = NAP:BuildGraphSelection(bins, snapshot.startTime, snapshot.endTime, CopyTable(addonKeys, true), function()
-            if isStarting then return; end -- finished right away; the redraw that started it uses it
+        local started = NAP:BuildGraphSelection(snapshot, bins, CopyTable(addonKeys, true), function()
             if state.rendered and state.rendered.bins == bins then
                 self:Redraw(true);
             end
         end);
-        isStarting = false;
-        bins.selectionUnavailable = not started or nil;
+        if not started then
+            bins.selectionUnavailable = true;
+        end
     end
 
     return bins.selectionUnavailable and SELECTION_ESTIMATE_NOTE or SELECTION_PENDING_NOTE;
@@ -1704,8 +1776,9 @@ function graphFrame:OnLegendEntryEnter(button)
         GameTooltip:AddLine(WARNING_MARKUP .. ' ' .. entry.warning, 1, 1, 1, true);
     end
     local shownAddons = state.rendered and state.rendered.addonKeys or {};
-    if entry.isAddon and not entry.isShown and #shownAddons >= MAX_SERIES then
-        GameTooltip_AddErrorLine(GameTooltip, MANY_LINES_WARNING);
+    local maxSeries = self:GetMaxAddonLines();
+    if entry.isAddon and not entry.isShown and #shownAddons >= maxSeries then
+        GameTooltip_AddErrorLine(GameTooltip, MANY_LINES_WARNING:format(maxSeries));
     end
     if FPS_SERIES_KEY ~= entry.key then
         GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. (entry.isShown and ' to hide' or ' to show'));
@@ -1826,8 +1899,9 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
         pin:SetTooltip(function(tooltip)
             GameTooltip_SetTitle(tooltip, 'Pin');
             GameTooltip_AddNormalLine(tooltip, 'Always show this addon in the graph.');
-            if #shownAddons >= MAX_SERIES and not tContains(shownAddons, key) then
-                GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING);
+            local maxSeries = self:GetMaxAddonLines();
+            if #shownAddons >= maxSeries and not tContains(shownAddons, key) then
+                GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING:format(maxSeries));
             end
         end);
     end

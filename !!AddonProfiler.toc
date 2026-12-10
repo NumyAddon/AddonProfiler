@@ -29,6 +29,7 @@
 ## Category-zhTW: 開發工具
 
 libs\embeds.xml
+DelayedQueue.lua
 Data.lua
 FrameBudget.lua
 ProfilerFrame.lua

@@ -56,7 +56,6 @@
 --- @field recentAvg table<string, number> # addonName -> ms
 --- @field peakTime table<string, number> # addonName -> ms
 --- @field graph string? # NAP_SavedSnapshotGraph as Deflate-compressed CBOR; set once the graph is finished, for persisted snapshots
---- @field graphSize number? # #graph, to tell whether the saved variable kept every byte
 
 --- @class NAP_SnapshotCollection
 --- @field snapshot NAP_Snapshot|NAP_PartialSnapshot
@@ -89,6 +88,38 @@
 --- @field textKey nil|string # either textKey or textFunc must be defined
 --- @field tooltip nil|string
 --- @field sortMethods {[-1]: fun(NAP_ElementData, NAP_ElementData): boolean, [1]: fun(NAP_ElementData, NAP_ElementData): boolean}
+
+--- @class NAP_PendingStep
+--- @field step fun(stopAt: number): boolean
+--- @field label string # names it in the function profiler
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot|nil # whose data the step adds to; nil for work that is never saved
+--- @field isGraphWork boolean # only saved when graph data is persisted
+--- @field onError fun()? # called when the step errors, and is dropped
+
+--- Frames of a bucket to add to graph bins
+--- @class NAP_TickRange
+--- @field bucket NAP_Bucket
+--- @field fromIndex number
+--- @field toIndex number
+--- @field tickBins table<number, number>? # [tickIndex] = bin, once the frame data is added
+--- @field firstTick number? # the first and last frame that weren't skipped, once the frame data is added
+--- @field lastTick number?
+--- @field series NAP_TickSeries? # while its addons are being added
+
+--- The addons of a bucket, and the graph bins they're added to; lists by index
+--- @class NAP_TickSeries
+--- @field lastTicks table<number, number>[] # [tickIndex] = ms
+--- @field sums table<number, number>[] # [bin] = ms
+--- @field peaks table<number, number>[]
+--- @field total table<number, number>? # the Addon Total's lastTicks
+--- @field totalSums table<number, number>?
+--- @field totalPeaks table<number, number>?
+--- @field excluded table<number, number>[]? # lastTicks subtracted from the total
+--- @field realSums table<number, number>? # the total including the excluded addons
+--- @field realPeaks table<number, number>?
+--- @field selection table<number, number>[]? # lastTicks added up for the Selection Total
+--- @field selectionSums table<number, number>?
+--- @field selectionPeaks table<number, number>?
 
 --- Per-bin sums of the frame data of a time range, used by the graph window
 --- @class NAP_GraphBins
@@ -141,7 +172,9 @@
 --- @field key string # addonName, or a special key for the total or the framerate
 --- @field title string
 --- @field color number[]
---- @field values table<number, number> # bin -> value; nil for bins without frames
+--- @field values table<number, number> # bin -> value; nil for bins without frames. On the Average & Peak graph, the averages
+--- @field peakValues table<number, number>? # Average & Peak graph only: bin -> peak
+--- @field peakColor number[]? # Average & Peak graph only: the colour of the peak line
 --- @field scale number? # temporary: plain FPS values are scaled onto the ms axis
 
 --- What the graph window currently shows, for the hover tooltip

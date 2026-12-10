@@ -115,7 +115,6 @@ function NAP:Init()
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketPeaksToSnapshot');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'ResetMetrics');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'BuildSnapshotGraph');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddSnapshotGraphSeries');
             NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CheckBudgetAlerts');
         end
 
@@ -345,8 +344,10 @@ function NAP:InitDB()
         pinnedAddons = {},
         --- @type table<string, true> # [addonName] = true; excluded from the list and the totals
         excludedAddons = {},
-        --- @type 'average'|'peak'|'share'|'fps'
+        --- @type 'average'|'peak'|'combined'|'share'|'fps'
         graphType = 'average',
+        --- @type 'average'|'peak'|'combined'
+        graphCpuTimeType = 'average',
         graphTimeRange = 60,
         graphShowTotal = true,
         graphShowSelectionTotal = true,

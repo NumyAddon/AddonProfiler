@@ -149,12 +149,12 @@ GraphFrame:Hide();
 
 --- @class NAP_GraphState
 local state = {
-    --- @type { type: string, timeRange: number?, snapshot: NAP_Snapshot?, snapshotLabel: string? } # what is shown, from the picks below
+    --- @type { type: string, timeRange: number?, entry: NAP_SnapshotCollection?, snapshot: NAP_Snapshot?, snapshotLabel: string? } # what is shown, from the picks below; snapshot is the entry's, decoded
     range = { type = RANGE_TYPE_TIME }, -- timeRange is set in GraphFrame:Init
     rangeGroup = RANGE_GROUP_TIME, -- the picked group in the range dropdown; the time range is NAP.db.graphTimeRange
-    --- @type NAP_Snapshot? # the picked encounter; nil for "Last Encounter"
+    --- @type NAP_EncounterSnapshot? # the picked encounter; nil for "Last Encounter"
     encounterPick = nil,
-    --- @type NAP_Snapshot? # the picked keystone dungeon; nil for "Last Keystone Dungeon"
+    --- @type NAP_ChallengeModeSnapshot? # the picked keystone dungeon; nil for "Last Keystone Dungeon"
     keystonePick = nil,
     --- @type NAP_GraphBins? # live bins, built incrementally from the buckets
     live = nil,
@@ -703,8 +703,8 @@ function GraphFrame:Init()
                 encounters:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, false);
             end
             for index, encounterData in ipairs_reverse(NAP.encounterSnapshots) do
-                if Data:HasSnapshotGraph(encounterData.snapshot) then
-                    encounters:CreateRadio(self:FormatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData.snapshot);
+                if Data:HasSnapshotGraph(encounterData) then
+                    encounters:CreateRadio(self:FormatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData);
                 end
             end
             encounters:SetEnabled(hasEncounter);
@@ -716,8 +716,8 @@ function GraphFrame:Init()
                 keystones:CreateRadio(LAST_KEYSTONE, isKeystoneSelected, selectKeystone, false);
             end
             for index, keyData in ipairs_reverse(NAP.challengeModeSnapshots) do
-                if Data:HasSnapshotGraph(keyData.snapshot) then
-                    keystones:CreateRadio(self:FormatKeystone(index, keyData), isKeystoneSelected, selectKeystone, keyData.snapshot);
+                if Data:HasSnapshotGraph(keyData) then
+                    keystones:CreateRadio(self:FormatKeystone(index, keyData), isKeystoneSelected, selectKeystone, keyData);
                 end
             end
             keystones:SetEnabled(hasKeystone);
@@ -893,30 +893,33 @@ end
 
 --- @param collection NAP_EncounterSnapshot[]|NAP_ChallengeModeSnapshot[]
 --- @param format fun(self: NAP_GraphFrame, index: number, data: table): string # FormatEncounter or FormatKeystone
---- @param pick NAP_Snapshot? # nil for the newest
---- @return NAP_Snapshot? snapshot # one with a finished graph
+--- @param pick NAP_PersistableSnapshotCollection? # nil for the most recent
+--- @return NAP_PersistableSnapshotCollection? entry # one with a finished graph
 --- @return string? label
 function GraphFrame:FindSnapshot(collection, format, pick)
     for index, data in ipairs_reverse(collection) do
-        if Data:HasSnapshotGraph(data.snapshot) and (pick == nil or pick == data.snapshot) then
-            return data.snapshot, format(self, index, data);
+        if Data:HasSnapshotGraph(data) and (pick == nil or pick == data) then
+            return data, format(self, index, data);
         end
     end
 end
 
---- @return NAP_Snapshot? # the newest combat with a finished graph
+--- @return NAP_CombatSnapshot? # the most recent combat with a finished graph
 function GraphFrame:FindLatestCombat()
     for _, combatData in ipairs_reverse(NAP.combatSnapshots) do
-        if Data:HasSnapshotGraph(combatData.snapshot) then
-            return combatData.snapshot;
+        if Data:HasSnapshotGraph(combatData) then
+            return combatData;
         end
     end
 end
 
---- @param combat NAP_Snapshot?
+--- @param combat NAP_CombatSnapshot? # one with a finished graph
 --- @return string
 function GraphFrame:FormatLastCombat(combat)
-    return combat and ('Last Combat (%s)'):format(self:FormatAxisTime(combat.endTime - combat.startTime, true)) or 'Last Combat';
+    if not combat then return 'Last Combat'; end
+    local snapshot = combat.snapshot --[[@as NAP_Snapshot]];
+
+    return ('Last Combat (%s)'):format(self:FormatAxisTime(snapshot.endTime - snapshot.startTime, true));
 end
 
 --- @param keys string[]
@@ -1006,32 +1009,32 @@ function GraphFrame:SelectTimeRange(seconds)
     return self:SelectRangeGroup(RANGE_GROUP_TIME);
 end
 
---- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
+--- @param entry NAP_EncounterSnapshot|false # false for "Last Encounter"
 --- @return boolean
-function GraphFrame:IsEncounterSelected(snapshot)
-    if not snapshot then return state.encounterPick == nil; end
+function GraphFrame:IsEncounterSelected(entry)
+    if not entry then return state.encounterPick == nil; end
 
-    return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == self:FindSnapshot(NAP.encounterSnapshots, self.FormatEncounter, nil));
+    return state.encounterPick == entry or (state.encounterPick == nil and entry == self:FindSnapshot(NAP.encounterSnapshots, self.FormatEncounter, nil));
 end
 
---- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
-function GraphFrame:SelectEncounter(snapshot)
-    state.encounterPick = snapshot or nil;
+--- @param entry NAP_EncounterSnapshot|false # false for "Last Encounter"
+function GraphFrame:SelectEncounter(entry)
+    state.encounterPick = entry or nil;
 
     return self:SelectRangeGroup(RANGE_GROUP_ENCOUNTER);
 end
 
---- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
+--- @param entry NAP_ChallengeModeSnapshot|false # false for "Last Keystone Dungeon"
 --- @return boolean
-function GraphFrame:IsKeystoneSelected(snapshot)
-    if not snapshot then return state.keystonePick == nil; end
+function GraphFrame:IsKeystoneSelected(entry)
+    if not entry then return state.keystonePick == nil; end
 
-    return state.keystonePick == snapshot or (state.keystonePick == nil and snapshot == self:FindSnapshot(NAP.challengeModeSnapshots, self.FormatKeystone, nil));
+    return state.keystonePick == entry or (state.keystonePick == nil and entry == self:FindSnapshot(NAP.challengeModeSnapshots, self.FormatKeystone, nil));
 end
 
---- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
-function GraphFrame:SelectKeystone(snapshot)
-    state.keystonePick = snapshot or nil;
+--- @param entry NAP_ChallengeModeSnapshot|false # false for "Last Keystone Dungeon"
+function GraphFrame:SelectKeystone(entry)
+    state.keystonePick = entry or nil;
 
     return self:SelectRangeGroup(RANGE_GROUP_KEYSTONE);
 end
@@ -1672,7 +1675,7 @@ end
 --- @return number lastBin
 function GraphFrame:GetBinsAndRange()
     if state.range.type == RANGE_TYPE_SNAPSHOT then
-        local bins = Data:GetSnapshotGraph(state.range.snapshot);
+        local bins = Data:GetSnapshotGraph(state.range.entry);
         if not bins or bins.isPending then return nil, 0, 0; end
 
         return bins, bins.firstBin or 0, bins.lastBin or 0;
@@ -1692,17 +1695,18 @@ function GraphFrame:ApplyRange()
         local collection = isEncounter and NAP.encounterSnapshots or NAP.challengeModeSnapshots;
         local format = isEncounter and self.FormatEncounter or self.FormatKeystone;
         local pick = isEncounter and state.encounterPick or state.keystonePick;
-        local snapshot, label;
+        local entry, label;
         if pick then
-            snapshot, label = self:FindSnapshot(collection, format, pick);
+            entry, label = self:FindSnapshot(collection, format, pick);
         end
-        if not snapshot then
-            snapshot, label = self:FindSnapshot(collection, format, nil), isEncounter and LAST_ENCOUNTER or LAST_KEYSTONE;
+        if not entry then
+            entry, label = self:FindSnapshot(collection, format, nil), isEncounter and LAST_ENCOUNTER or LAST_KEYSTONE;
         end
-        range = { type = RANGE_TYPE_SNAPSHOT, snapshot = snapshot, snapshotLabel = label };
+        local snapshot = entry and Data:GetEntrySnapshot(entry) --[[@as NAP_Snapshot?]];
+        range = { type = RANGE_TYPE_SNAPSHOT, entry = entry, snapshot = snapshot, snapshotLabel = label };
     elseif state.rangeGroup == RANGE_GROUP_COMBAT then
         local combat = self:FindLatestCombat();
-        range = { type = RANGE_TYPE_SNAPSHOT, snapshot = combat, snapshotLabel = self:FormatLastCombat(combat) };
+        range = { type = RANGE_TYPE_SNAPSHOT, entry = combat, snapshot = combat and combat.snapshot --[[@as NAP_Snapshot?]], snapshotLabel = self:FormatLastCombat(combat) };
     else
         range = { type = RANGE_TYPE_TIME, timeRange = NAP.db.graphTimeRange };
     end

@@ -132,6 +132,7 @@ local MAX_POINTS = 300;
 local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
 local LEVEL_BINS_PER_STEP = 64; -- bins merged per series and side between time checks, when a zoom level is filled in over frames
 local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
+local SAVED_SNAPSHOT_FORMAT = 1; -- version of the saved snapshots (tabular data)
 local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
 local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
 local REAL_TOTAL_KEY = '\00realtotal\00'; -- the total including the excluded addons, so it can be recomputed for other exclusions
@@ -393,8 +394,9 @@ function Data:AddBucketPeaksToOpenSnapshots(lastBucketIndex)
     end
     for _, collection in ipairs({ NAP.combatSnapshots, NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         local latest = collection[#collection];
-        local snapshot = latest and latest.snapshot;
-        if snapshot and not snapshot.isComplete and snapshot.peakTime then
+        local snapshot = latest and not self:IsEntryComplete(latest) and latest.snapshot;
+        --- @cast snapshot NAP_PartialSnapshot|false|nil
+        if snapshot and snapshot.peakTime then
             self:AddBucketPeaksToSnapshot(snapshot, buckets);
         end
     end
@@ -493,15 +495,16 @@ function Data:ENCOUNTER_END(encounterID, _, difficultyID, _, success)
         if NAP:IsLogging() then NAP:Print('Encounter ended without matching encounter start'); end
         return;
     end
-    if snapshot.snapshot.isComplete then return; end
+    if self:IsEntryComplete(snapshot) then return; end
     snapshot.kill = success == 1;
 
-    self:CloseSnapshot(snapshot.snapshot);
+    self:CloseSnapshot(snapshot.snapshot --[[@as NAP_PartialSnapshot]]);
     NAP.encounterPeakMs = nil;
-    self:BuildSnapshotGraph(snapshot.snapshot);
+    self:BuildSnapshotGraph(snapshot.snapshot --[[@as NAP_Snapshot]]);
     if #NAP.encounterSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
         t_remove(NAP.encounterSnapshots, 1);
     end
+    self:SaveSnapshots();
 end
 
 function Data:CHALLENGE_MODE_START()
@@ -538,15 +541,16 @@ function Data:CHALLENGE_MODE_COMPLETED()
         if NAP:IsLogging() then NAP:Print('Challenge mode ended without matching start'); end
         return;
     end
-    if snapshot.snapshot.isComplete then return; end
+    if self:IsEntryComplete(snapshot) then return; end
     snapshot.completed = true;
 
-    self:CloseSnapshot(snapshot.snapshot);
+    self:CloseSnapshot(snapshot.snapshot --[[@as NAP_PartialSnapshot]]);
     NAP.challengeModePeakMs = nil;
-    self:BuildSnapshotGraph(snapshot.snapshot);
+    self:BuildSnapshotGraph(snapshot.snapshot --[[@as NAP_Snapshot]]);
     if #NAP.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
         t_remove(NAP.challengeModeSnapshots, 1);
     end
+    self:SaveSnapshots();
 end
 
 function Data:PLAYER_LEAVING_WORLD()
@@ -557,14 +561,15 @@ function Data:PLAYER_LEAVING_WORLD()
         if NAP:IsLogging() then NAP:Print('Challenge mode ended without matching start'); end
         return;
     end
-    if snapshot.snapshot.isComplete then return; end
+    if self:IsEntryComplete(snapshot) then return; end
 
-    self:CloseSnapshot(snapshot.snapshot);
+    self:CloseSnapshot(snapshot.snapshot --[[@as NAP_PartialSnapshot]]);
     NAP.challengeModePeakMs = nil;
-    self:BuildSnapshotGraph(snapshot.snapshot);
+    self:BuildSnapshotGraph(snapshot.snapshot --[[@as NAP_Snapshot]]);
     if #NAP.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
         t_remove(NAP.challengeModeSnapshots, 1);
     end
+    self:SaveSnapshots();
 end
 
 function Data:StartPurgeTicker()
@@ -820,20 +825,19 @@ end
 
 --- @param collection NAP_SnapshotCollection[]
 --- @param preferredIndex number
---- @return NAP_Snapshot|nil
+--- @return NAP_Snapshot|nil # decoded the first time a saved one is asked for
 function Data:GetSnapshotFromCollection(collection, preferredIndex)
     local index = preferredIndex;
     if index == HISTORY_LATEST then
         index = #collection;
-        local snapshot = collection[index] and collection[index].snapshot;
-        if snapshot and not snapshot.isComplete then
+        if collection[index] and not self:IsEntryComplete(collection[index]) then
             index = index - 1;
         end
     end
 
-    local snapshot = collection[index] and collection[index].snapshot;
-    if snapshot and snapshot.isComplete then
-        return snapshot;
+    local entry = collection[index];
+    if entry and self:IsEntryComplete(entry) then
+        return self:GetEntrySnapshot(entry) --[[@as NAP_Snapshot?]];
     end
 end
 
@@ -1527,8 +1531,9 @@ function Data:AddBucketsToOpenSnapshotGraphs(lastBucketIndex)
     local buckets = NAP.snapshots.buckets;
     for _, collection in ipairs({ NAP.combatSnapshots, NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         local latest = collection[#collection];
-        local snapshot = latest and latest.snapshot;
-        if snapshot and not snapshot.isComplete then
+        local snapshot = latest and not self:IsEntryComplete(latest) and latest.snapshot;
+        --- @cast snapshot NAP_PartialSnapshot|false|nil
+        if snapshot then
             --- @type NAP_TickRange[]
             local tickRanges = {};
             for bucketIndex = 1, lastBucketIndex do
@@ -1625,6 +1630,146 @@ function Data:BuildSnapshotGraph(snapshot)
     end);
 end
 
+---------------------
+-- SAVED SNAPSHOTS --
+---------------------
+
+--- @type table<NAP_SnapshotCollection, NAP_Snapshot|false> # [entry] = its snapshot, kept once decoded or encoded; false if it can't be read
+Data.loadedSnapshots = setmetatable({}, { __mode = 'k' });
+--- @type table<NAP_SnapshotCollection, fun(stopAt: number): boolean> # [entry] = the step that encodes its snapshot; the queue holds it while it's pending
+Data.snapshotEncodeSteps = setmetatable({}, { __mode = 'kv' }); -- weak values too, as the step holds its entry
+
+--- @param allCharacters boolean? # also the other characters' saved snapshots
+--- @return NAP_PersistableSnapshotCollection[][] # the encounters and keystone dungeons that are saved: this character's, if persisted
+function Data:GetSavedCollections(allCharacters)
+    local collections = {};
+    if NAP.db.persistEncounterSnapshots then t_insert(collections, NAP.encounterSnapshots); end
+    if NAP.db.persistChallengeModeSnapshots then t_insert(collections, NAP.challengeModeSnapshots); end
+    if allCharacters then -- this character's are listed again when persisted
+        for _, persisted in ipairs({ NAP.db.persistedEncounterSnapshots, NAP.db.persistedChallengeModeSnapshots }) do
+            for _, collection in pairs(persisted) do
+                t_insert(collections, collection);
+            end
+        end
+    end
+
+    return collections;
+end
+
+--- @param encoded string? # Deflate-compressed CBOR
+--- @return table? # nil if there is none, or it can't be read
+function Data:DecodeSaved(encoded)
+    if type(encoded) ~= 'string' then return nil; end
+    local ok, serialized = pcall(C_EncodingUtil.DecompressString, encoded, Enum.CompressionMethod.Deflate);
+    if not ok or (type(serialized) ~= 'string') then return nil; end
+    local saved;
+    ok, saved = pcall(C_EncodingUtil.DeserializeCBOR, serialized);
+    if not ok or (type(saved) ~= 'table') then return nil; end
+
+    return saved;
+end
+
+--- Whether the entry's snapshot is finished. Saved ones always are, so they aren't decoded for it.
+--- @param entry NAP_SnapshotCollection
+--- @return boolean
+function Data:IsEntryComplete(entry)
+    local snapshot = entry.snapshot;
+
+    return (type(snapshot) == 'string') or snapshot.isComplete;
+end
+
+--- The entry's snapshot if it's in memory; doesn't decode a saved one
+--- @param entry NAP_SnapshotCollection
+--- @return NAP_Snapshot|NAP_PartialSnapshot|nil
+function Data:GetLoadedSnapshot(entry)
+    local snapshot = entry.snapshot;
+    if type(snapshot) == 'table' then return snapshot; end
+
+    return self.loadedSnapshots[entry] or nil;
+end
+
+--- The entry's snapshot; a saved one is decoded the first time, and kept in memory
+--- @param entry NAP_SnapshotCollection
+--- @return NAP_Snapshot|NAP_PartialSnapshot|nil # nil if the saved snapshot can't be read
+function Data:GetEntrySnapshot(entry)
+    local snapshot = entry.snapshot;
+    if type(snapshot) == 'table' then return snapshot; end
+    local loaded = self.loadedSnapshots[entry];
+    if loaded == nil then
+        local saved = self:DecodeSaved(snapshot);
+        loaded = saved and (saved.format == SAVED_SNAPSHOT_FORMAT) and saved.snapshot;
+        if
+            (type(loaded) ~= 'table')
+            or (loaded.isComplete ~= true)
+            or (type(loaded.startTime) ~= 'number')
+            or (type(loaded.endTime) ~= 'number')
+        then
+            loaded = false; -- unreadable, don't try again
+        end
+        self.loadedSnapshots[entry] = loaded;
+    end
+
+    return loaded or nil;
+end
+
+--- Encodes a finished snapshot into entry.snapshot, for the saved variables, over two frames; the table is kept in memory
+--- @param entry NAP_PersistableSnapshotCollection # its snapshot is a finished table
+--- @param forget boolean? # don't keep the table in memory
+function Data:EncodeSnapshot(entry, forget)
+    local snapshot = entry.snapshot;
+    --- @cast snapshot NAP_Snapshot
+    local serialized;
+    local function step()
+        if not serialized then
+            --- @type NAP_SavedSnapshot
+            local saved = { format = SAVED_SNAPSHOT_FORMAT, snapshot = snapshot };
+            serialized = C_EncodingUtil.SerializeCBOR(saved);
+
+            return false; -- compressed on the next frame
+        end
+        if not forget then
+            self.loadedSnapshots[entry] = snapshot;
+        end
+        entry.snapshot = C_EncodingUtil.CompressString(serialized, Enum.CompressionMethod.Deflate);
+
+        return true;
+    end
+    self.snapshotEncodeSteps[entry] = step;
+    DelayedQueue:Add(DelayedQueue.Priority.Save, snapshot, false, 'EncodeSnapshot', step);
+end
+
+--- Starts encoding the finished persisted snapshots that are still a table: new ones, and ones saved by older versions
+--- @param allCharacters boolean? # every character's saved snapshots, rather than only this character's
+function Data:SaveSnapshots(allCharacters)
+    for _, collection in ipairs(self:GetSavedCollections(allCharacters)) do
+        -- this character's come first, so an entry listed twice is encoded as this character's
+        local isOtherCharacter = (collection ~= NAP.encounterSnapshots) and (collection ~= NAP.challengeModeSnapshots);
+        for _, entry in ipairs(collection) do
+            local step = self.snapshotEncodeSteps[entry];
+            local snapshot = entry.snapshot;
+            if (type(snapshot) == 'table') and snapshot.isComplete and not (step and DelayedQueue:IsPending(step)) then
+                self:EncodeSnapshot(entry, isOtherCharacter);
+            end
+        end
+    end
+end
+
+--- Older versions saved the snapshots as tables, with their graphs inside. The graphs move to the entry now, and the snapshots are encoded a few seconds after login.
+function Data:ConvertSavedSnapshots()
+    for _, collection in ipairs(self:GetSavedCollections(true)) do
+        for _, entry in ipairs(collection) do
+            local snapshot = entry.snapshot;
+            if (type(snapshot) == 'table') and (snapshot.graph or snapshot.graphSelection) then
+                entry.graph = entry.graph or snapshot.graph;
+                entry.graphSelection = entry.graphSelection or snapshot.graphSelection;
+                snapshot.graph, snapshot.graphSelection = nil, nil;
+            end
+        end
+    end
+    -- wait a few seconds before encoding/compressing snapshots
+    C_Timer.After(5, function() self:SaveSnapshots(true); end);
+end
+
 ---------------------------
 -- SAVED SNAPSHOT GRAPHS --
 ---------------------------
@@ -1658,11 +1803,11 @@ function Data:FromSavedValues(saved, scale)
     return values;
 end
 
---- Encodes a finished snapshot graph into snapshot.graph, for the saved variables; spread over frames.
+--- Encodes a finished snapshot graph into entry.graph, for the saved variables; spread over frames.
 --- The Selection Total is saved on its own, by EncodeSnapshotSelection.
---- @param snapshot NAP_Snapshot
+--- @param entry NAP_PersistableSnapshotCollection # its snapshot is in memory
 --- @param bins NAP_GraphBins # finished snapshot bins
-function Data:EncodeSnapshotGraph(snapshot, bins)
+function Data:EncodeSnapshotGraph(entry, bins)
     local numBins = bins.lastBin + 1;
     -- listed now, as a new Selection Total can be added to bins.sum meanwhile
     local addonNames = {};
@@ -1676,8 +1821,7 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
     local serialized;
     local function step(stopAt)
         if serialized then
-            local graph = C_EncodingUtil.CompressString(serialized, Enum.CompressionMethod.Deflate);
-            snapshot.graph = graph;
+            entry.graph = C_EncodingUtil.CompressString(serialized, Enum.CompressionMethod.Deflate);
             bins.encodeStep = nil;
 
             return true;
@@ -1724,13 +1868,13 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
         return false;
     end
     bins.encodeStep = step;
-    DelayedQueue:Add(DelayedQueue.Priority.Save, snapshot, true, 'EncodeGraph', step);
+    DelayedQueue:Add(DelayedQueue.Priority.Save, self:GetLoadedSnapshot(entry), true, 'EncodeGraph', step);
 end
 
---- Encodes the Selection Total of a finished snapshot graph into snapshot.graphSelection, separate from the graph, so a new selection doesn't encode the whole graph again
---- @param snapshot NAP_Snapshot
+--- Encodes the Selection Total of a finished snapshot graph into entry.graphSelection, separate from the graph, so a new selection doesn't encode the whole graph again
+--- @param entry NAP_PersistableSnapshotCollection # its snapshot is in memory
 --- @param bins NAP_GraphBins # finished snapshot bins, with a finished Selection Total
-function Data:EncodeSnapshotSelection(snapshot, bins)
+function Data:EncodeSnapshotSelection(entry, bins)
     local function step()
         bins.selectionEncodeStep = nil;
         local selection, peaks = bins.selection, bins.peak[SELECTION_TOTAL_KEY];
@@ -1738,39 +1882,35 @@ function Data:EncodeSnapshotSelection(snapshot, bins)
 
         --- @type NAP_SavedGraphSelection
         local saved = { addons = selection, peak = self:ToSavedValues(peaks, bins.lastBin + 1, US_PER_MS) };
-        local encoded = C_EncodingUtil.CompressString(C_EncodingUtil.SerializeCBOR(saved), Enum.CompressionMethod.Deflate);
-        snapshot.graphSelection = encoded;
+        entry.graphSelection = C_EncodingUtil.CompressString(C_EncodingUtil.SerializeCBOR(saved), Enum.CompressionMethod.Deflate);
         bins.savedSelectionKey = bins.selectionKey;
 
         return true;
     end
     bins.selectionEncodeStep = step;
-    DelayedQueue:Add(DelayedQueue.Priority.Save, snapshot, true, 'EncodeSelection', step);
+    DelayedQueue:Add(DelayedQueue.Priority.Save, self:GetLoadedSnapshot(entry), true, 'EncodeSelection', step);
 end
 
---- @param snapshot NAP_Snapshot
+--- @param entry NAP_SnapshotCollection
 --- @return NAP_SavedGraphSelection? # nil if there is none, or it can't be read
-function Data:DeserializeSnapshotSelection(snapshot)
-    local encoded = snapshot.graphSelection;
-    if not encoded then return nil; end
-    local ok, serialized = pcall(C_EncodingUtil.DecompressString, encoded, Enum.CompressionMethod.Deflate);
-    if not ok or type(serialized) ~= 'string' then return nil; end
-    local saved;
-    ok, saved = pcall(C_EncodingUtil.DeserializeCBOR, serialized);
-    if not ok or type(saved) ~= 'table' or type(saved.addons) ~= 'table' then return nil; end
+function Data:DeserializeSnapshotSelection(entry)
+    local saved = self:DecodeSaved(entry.graphSelection);
+    if not saved or (type(saved.addons) ~= 'table') then return nil; end
 
     return saved;
 end
 
---- @param snapshot NAP_Snapshot
+--- @param entry NAP_SnapshotCollection # with a saved graph
+--- @param snapshot NAP_Snapshot # the entry's snapshot
 --- @return NAP_GraphBins? # nil if the saved graph can't be read
-function Data:DeserializeSnapshotGraph(snapshot)
-    local ok, serialized = pcall(C_EncodingUtil.DecompressString, snapshot.graph, Enum.CompressionMethod.Deflate);
-    if not ok or type(serialized) ~= 'string' then return nil; end
-    local saved;
-    ok, saved = pcall(C_EncodingUtil.DeserializeCBOR, serialized);
-    if not ok or type(saved) ~= 'table' or saved.format ~= SNAPSHOT_GRAPH_FORMAT
-        or type(saved.binSeconds) ~= 'number' or type(saved.numBins) ~= 'number' or type(saved.addons) ~= 'table'
+function Data:DeserializeSnapshotGraph(entry, snapshot)
+    local saved = self:DecodeSaved(entry.graph);
+    if
+        not saved
+        or (saved.format ~= SNAPSHOT_GRAPH_FORMAT)
+        or (type(saved.binSeconds) ~= 'number')
+        or (type(saved.numBins) ~= 'number')
+        or (type(saved.addons) ~= 'table')
     then
         return nil;
     end
@@ -1796,9 +1936,9 @@ function Data:DeserializeSnapshotGraph(snapshot)
             bins.peak[addonName] = self:FromSavedValues(series.peak, US_PER_MS);
         end
     end
-    local selection = self:DeserializeSnapshotSelection(snapshot);
+    local selection = self:DeserializeSnapshotSelection(entry);
     if not selection then
-        snapshot.graphSelection = nil; -- unreadable, don't try again
+        entry.graphSelection = nil; -- unreadable, don't try again
         selection = saved.selection; -- saved within the graph before
     end
     if type(selection) == 'table' and type(selection.addons) == 'table' then
@@ -1814,31 +1954,34 @@ function Data:DeserializeSnapshotGraph(snapshot)
     return bins;
 end
 
---- Whether the snapshot has a finished graph; doesn't read a saved one yet
---- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
+--- Whether the entry's snapshot has a finished graph; doesn't read a saved one yet
+--- @param entry NAP_SnapshotCollection
 --- @return boolean
-function Data:HasSnapshotGraph(snapshot)
-    local bins = NAP.snapshotGraphs[snapshot];
+function Data:HasSnapshotGraph(entry)
+    local snapshot = self:GetLoadedSnapshot(entry);
+    local bins = snapshot and NAP.snapshotGraphs[snapshot];
     if bins then return not bins.isPending; end
 
-    return snapshot.graph ~= nil;
+    return entry.graph ~= nil;
 end
 
---- The graph of a snapshot: built this session, or read from the saved variables
---- @param snapshot NAP_Snapshot|NAP_PartialSnapshot|nil
+--- The graph of an entry's snapshot: built this session, or read from the saved variables
+--- @param entry NAP_SnapshotCollection?
 --- @return NAP_GraphBins? # nil if there is none; check isPending before showing it
-function Data:GetSnapshotGraph(snapshot)
+function Data:GetSnapshotGraph(entry)
+    local snapshot = entry and self:GetEntrySnapshot(entry);
     if not snapshot then return nil; end
+    --- @cast entry NAP_SnapshotCollection
     local bins = NAP.snapshotGraphs[snapshot];
-    if bins or not snapshot.graph then return bins; end
+    if bins or not entry.graph then return bins; end
     --- @cast snapshot NAP_Snapshot
 
-    bins = self:DeserializeSnapshotGraph(snapshot);
+    bins = self:DeserializeSnapshotGraph(entry, snapshot);
     if bins then
         NAP.snapshotGraphs[snapshot] = bins;
     else
         -- unreadable, don't try again
-        snapshot.graph, snapshot.graphSelection = nil, nil;
+        entry.graph, entry.graphSelection = nil, nil;
     end
 
     return bins;
@@ -1848,17 +1991,13 @@ end
 --- Called once a graph or a Selection Total is finished, so little is left for logout.
 function Data:SaveSnapshotGraphs()
     if not NAP.db.persistGraphData then return; end
-    local collections = {};
-    if NAP.db.persistEncounterSnapshots then t_insert(collections, NAP.encounterSnapshots); end
-    if NAP.db.persistChallengeModeSnapshots then t_insert(collections, NAP.challengeModeSnapshots); end
-    for _, collection in ipairs(collections) do
+    for _, collection in ipairs(self:GetSavedCollections()) do
         for _, entry in ipairs(collection) do
-            local snapshot = entry.snapshot;
-            local bins = NAP.snapshotGraphs[snapshot];
-            if snapshot.isComplete and bins and not bins.isPending then
-                --- @cast snapshot NAP_Snapshot
-                if not snapshot.graph and not (bins.encodeStep and DelayedQueue:IsPending(bins.encodeStep)) then
-                    self:EncodeSnapshotGraph(snapshot, bins);
+            local snapshot = self:GetLoadedSnapshot(entry);
+            local bins = snapshot and NAP.snapshotGraphs[snapshot];
+            if bins and not bins.isPending and self:IsEntryComplete(entry) then
+                if not entry.graph and not (bins.encodeStep and DelayedQueue:IsPending(bins.encodeStep)) then
+                    self:EncodeSnapshotGraph(entry, bins);
                 end
                 -- a Selection Total that is still being added up is saved once it's done; until then, the saved one stays
                 if
@@ -1867,7 +2006,7 @@ function Data:SaveSnapshotGraphs()
                     and bins.savedSelectionKey ~= bins.selectionKey
                     and not (bins.selectionEncodeStep and DelayedQueue:IsPending(bins.selectionEncodeStep))
                 then
-                    self:EncodeSnapshotSelection(snapshot, bins);
+                    self:EncodeSnapshotSelection(entry, bins);
                 end
             end
         end
@@ -1878,20 +2017,20 @@ function Data:PLAYER_LOGOUT()
     -- the saved variables are written right after this; a fight still going on is dropped rather than finished
     for _, collection in ipairs({ NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         for index = #collection, 1, -1 do
-            if not collection[index].snapshot.isComplete then
+            if not self:IsEntryComplete(collection[index]) then
                 t_remove(collection, index);
             end
         end
     end
     DelayedQueue:Finish(true);
-    self:SaveSnapshotGraphs(); -- graphs that weren't encoded, e.g. persisted after the fight
+    -- what wasn't encoded yet, e.g. persisted after the fight
+    self:SaveSnapshots();
+    self:SaveSnapshotGraphs();
     DelayedQueue:Finish(true);
     if not NAP.db.persistGraphData then -- also the ones saved before it was turned off, of every character
-        for _, persisted in pairs({ NAP.db.persistedEncounterSnapshots, NAP.db.persistedChallengeModeSnapshots }) do
-            for _, collection in pairs(persisted) do
-                for _, entry in pairs(collection) do
-                    entry.snapshot.graph, entry.snapshot.graphSelection = nil, nil;
-                end
+        for _, collection in ipairs(self:GetSavedCollections(true)) do
+            for _, entry in pairs(collection) do
+                entry.graph, entry.graphSelection = nil, nil;
             end
         end
     end

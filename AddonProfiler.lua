@@ -410,6 +410,7 @@ function NAP:InitDB()
     else
         self.db.persistedChallengeModeSnapshots = {};
     end
+    Data:ConvertSavedSnapshots();
 end
 
 function NAP:ADDON_LOADED(addonName)
@@ -496,6 +497,7 @@ function NAP:CreateSharedSettings(rootDescription)
             self.db.persistEncounterSnapshots = not self.db.persistEncounterSnapshots;
             if self.db.persistEncounterSnapshots then
                 self.db.persistedEncounterSnapshots[characterKey] = self.encounterSnapshots;
+                Data:SaveSnapshots();
             else
                 self.db.persistedEncounterSnapshots[characterKey] = nil;
             end
@@ -511,6 +513,7 @@ function NAP:CreateSharedSettings(rootDescription)
             self.db.persistChallengeModeSnapshots = not self.db.persistChallengeModeSnapshots;
             if self.db.persistChallengeModeSnapshots then
                 self.db.persistedChallengeModeSnapshots[characterKey] = self.challengeModeSnapshots;
+                Data:SaveSnapshots();
             else
                 self.db.persistedChallengeModeSnapshots[characterKey] = nil;
             end

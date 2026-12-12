@@ -105,11 +105,12 @@ function DelayedQueue:Finish(onlySaved)
     local savedSnapshots;
     if onlySaved then
         savedSnapshots = {};
-        if NAP.db.persistEncounterSnapshots then
-            for _, entry in ipairs(NAP.encounterSnapshots) do savedSnapshots[entry.snapshot] = true; end
-        end
-        if NAP.db.persistChallengeModeSnapshots then
-            for _, entry in ipairs(NAP.challengeModeSnapshots) do savedSnapshots[entry.snapshot] = true; end
+        -- only convert snapshots for the current character
+        for _, collection in ipairs(NAP.Data:GetSavedCollections()) do
+            for _, entry in ipairs(collection) do
+                local snapshot = NAP.Data:GetLoadedSnapshot(entry);
+                if snapshot then savedSnapshots[snapshot] = true; end
+            end
         end
     end
     local queues = self.queues;

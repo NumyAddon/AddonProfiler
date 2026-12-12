@@ -1106,12 +1106,12 @@ function ProfilerFrame:SetupHistoryMenu(rootDescription)
     local encounter = rootDescription:CreateRadio("Encounters", isTypeSelected, selectType, HISTORY_TYPE_ENCOUNTER);
     encounter:SetTitleAndTextTooltip("Encounters", "Show addon performance during a raid/dungeon fight.");
     local latestIndex = #NAP.encounterSnapshots;
-    if NAP.encounterSnapshots[latestIndex] and not NAP.encounterSnapshots[latestIndex].snapshot.isComplete then -- encounter is still in progress
+    if NAP.encounterSnapshots[latestIndex] and not Data:IsEntryComplete(NAP.encounterSnapshots[latestIndex]) then -- encounter is still in progress
         latestIndex = latestIndex - 1;
     end
     encounter:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, { index = HISTORY_LATEST, isLatest = true });
     for index, encounterData in ipairs_reverse(NAP.encounterSnapshots) do
-        if encounterData.snapshot.isComplete then
+        if Data:IsEntryComplete(encounterData) then
             local text = self:FormatEncounter(index, encounterData);
             encounter:CreateRadio(text, isEncounterSelected, selectEncounter, { index = index, isLatest = index == latestIndex });
         end
@@ -1120,12 +1120,12 @@ function ProfilerFrame:SetupHistoryMenu(rootDescription)
     local challengeMode = rootDescription:CreateRadio("Keystone Dungeons", isTypeSelected, selectType, HISTORY_TYPE_CHALLENGE_MODE);
     challengeMode:SetTitleAndTextTooltip("Keystone Dungeons", "Show addon performance during keystone dungeon runs.");
     local latestCMIndex = #NAP.challengeModeSnapshots;
-    if NAP.challengeModeSnapshots[latestCMIndex] and not NAP.challengeModeSnapshots[latestCMIndex].snapshot.isComplete then -- challenge mode is still in progress
+    if NAP.challengeModeSnapshots[latestCMIndex] and not Data:IsEntryComplete(NAP.challengeModeSnapshots[latestCMIndex]) then -- challenge mode is still in progress
         latestCMIndex = latestCMIndex - 1;
     end
     challengeMode:CreateRadio(LAST_KEY, isChallengeModeSelected, selectChallengeMode, { index = HISTORY_LATEST, isLatest = true });
     for index, keyData in ipairs_reverse(NAP.challengeModeSnapshots) do
-        if keyData.snapshot.isComplete then
+        if Data:IsEntryComplete(keyData) then
             local text = self:FormatChallengeMode(index, keyData);
             challengeMode:CreateRadio(text, isChallengeModeSelected, selectChallengeMode, { index = index, isLatest = index == latestCMIndex });
         end

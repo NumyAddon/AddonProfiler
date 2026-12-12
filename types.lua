@@ -55,16 +55,24 @@
 --- @field bossAvg table<string, number> # addonName -> ms
 --- @field recentAvg table<string, number> # addonName -> ms
 --- @field peakTime table<string, number> # addonName -> ms
---- @field graph string? # NAP_SavedSnapshotGraph as Deflate-compressed CBOR; set once the graph is finished, for persisted snapshots
---- @field graphSelection string? # NAP_SavedGraphSelection as Deflate-compressed CBOR; the Selection Total of graph, saved apart so a new one is quick to save
+--- @field graph string? # saved here by older versions; moved to the entry on login
+--- @field graphSelection string? # saved here by older versions; moved to the entry on login
 
 --- @class NAP_SnapshotCollection
---- @field snapshot NAP_Snapshot|NAP_PartialSnapshot
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot|string # a string once encoded for the saved variables; read it with Data:GetEntrySnapshot
+--- @field graph string? # persisted snapshots only: NAP_SavedSnapshotGraph as Deflate-compressed CBOR; set once the graph is finished
+--- @field graphSelection string? # persisted snapshots only: NAP_SavedGraphSelection as Deflate-compressed CBOR; the Selection Total of graph, saved apart so a new one is quick to save
 
 --- @class NAP_CombatSnapshot: NAP_SnapshotCollection
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot # never saved
 
 --- @class NAP_PersistableSnapshotCollection: NAP_SnapshotCollection
 --- @field isCurrentSession boolean
+
+--- A finished snapshot as saved in NAP_SnapshotCollection.snapshot, as Deflate-compressed CBOR
+--- @class NAP_SavedSnapshot
+--- @field format number
+--- @field snapshot NAP_Snapshot
 
 --- @class NAP_ChallengeModeSnapshot: NAP_PersistableSnapshotCollection
 --- @field mapID number

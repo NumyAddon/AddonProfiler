@@ -83,11 +83,18 @@
 --- @field justifyLeft boolean? # defaults to false
 --- @field title string
 --- @field width number
---- @field textFormatter (fun(number): string)|(fun(string): string)
+--- @field textFormatter (fun(self: NAP_ProfilerFrame, value: number): string)|(fun(self: NAP_ProfilerFrame, value: string): string) # a profilerFrame:Format* method
 --- @field textFunc nil|fun(NAP_ElementData): string|number # either textKey or textFunc must be defined
 --- @field textKey nil|string # either textKey or textFunc must be defined
 --- @field tooltip nil|string
 --- @field sortMethods {[-1]: fun(NAP_ElementData, NAP_ElementData): boolean, [1]: fun(NAP_ElementData, NAP_ElementData): boolean}
+
+--- A row of the profiler list; see ProfilerFrame.lua
+--- @class NAP_RowMixin: BUTTON
+--- @field BG Texture?
+--- @field columnPool ObjectPool<FontString>
+--- @field initialized boolean
+--- @field GetElementData fun(self): NAP_ElementData
 
 --- @class NAP_PendingStep
 --- @field step fun(stopAt: number): boolean

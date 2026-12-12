@@ -141,9 +141,6 @@ end
 
 function DelayedQueue:EnableProfiling()
     local NumyFunctionProfiler = _G.NumyFunctionProfiler;
-    NumyFunctionProfiler:WrapInPlace(thisAddonName, 'DelayedQueue', self, 'Add');
-    NumyFunctionProfiler:WrapInPlace(thisAddonName, 'DelayedQueue', self, 'OnUpdate');
-    NumyFunctionProfiler:WrapInPlace(thisAddonName, 'DelayedQueue', self, 'Finish');
     self.stepProfilers = setmetatable({}, { __index = function(profilers, label)
         local profiler = NumyFunctionProfiler:Wrap(thisAddonName, 'DelayedQueue', 'Step.' .. label, function(step, stopAt)
             return step(stopAt);
@@ -153,9 +150,3 @@ function DelayedQueue:EnableProfiling()
         return profiler;
     end });
 end
-
-RunNextFrame(function()
-    if _G.NumyFunctionProfiler then
-        DelayedQueue:EnableProfiling();
-    end
-end);

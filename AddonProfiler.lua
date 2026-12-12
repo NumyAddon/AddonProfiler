@@ -1,5 +1,6 @@
 local thisAddonName, NAP = ...;
 
+local Data = NAP.Data;
 local t_insert = table.insert;
 local pairs = pairs;
 local StripHyperlinks = C_StringUtil and C_StringUtil.StripHyperlinks or StripHyperlinks;
@@ -63,6 +64,7 @@ function NAP:Init()
 
     self.eventFrame:SetScript('OnEvent', function(_, event, ...)
         if self[event] then self[event](self, ...); end
+        if Data[event] then Data[event](Data, ...); end
     end);
     self.eventFrame:RegisterEvent('ADDON_LOADED');
     self.eventFrame:RegisterEvent('ENCOUNTER_START');
@@ -77,7 +79,7 @@ function NAP:Init()
     self.eventFrame:RegisterEvent('PLAYER_LOGOUT');
 
     self.collectData = true;
-    self:StartPurgeTicker();
+    Data:StartPurgeTicker();
     SLASH_NUMY_ADDON_PROFILER1 = '/nap';
     SLASH_NUMY_ADDON_PROFILER2 = '/addonprofile';
     SLASH_NUMY_ADDON_PROFILER3 = '/addonprofiler';
@@ -92,36 +94,15 @@ function NAP:Init()
     end;
     RunNextFrame(function()
         if NumyFunctionProfiler then -- the irony of profiling the profiler (-:
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'OnUpdateActiveMode');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'OnUpdatePerformanceMode');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PurgeOldData');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'ENCOUNTER_START');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'ENCOUNTER_END');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_REGEN_DISABLED');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_REGEN_ENABLED');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CHALLENGE_MODE_START');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CHALLENGE_MODE_COMPLETED');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_LEAVING_WORLD');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PLAYER_ENTERING_WORLD');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetElementDataForAddon');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CollectData');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'PrepareFilteredData');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetCurrentMsSpikeMetrics');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetCurrentMsSpikeMetricsForAddon');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'GetCurrentMetrics');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CloseSnapshot');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketPeaksToOpenSnapshots');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketsToOpenSnapshotGraphs');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'AddBucketPeaksToSnapshot');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'ResetMetrics');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'BuildSnapshotGraph');
-            NumyFunctionProfiler:WrapInPlace(thisAddonName, 'ProfilerCore', self, 'CheckBudgetAlerts');
+            NumyFunctionProfiler:WrapModules(thisAddonName, 'Core', self);
+            NumyFunctionProfiler:WrapModules(thisAddonName, 'Data', Data);
+            NumyFunctionProfiler:WrapModules(thisAddonName, 'GraphFrame', self.GraphFrame);
+            NumyFunctionProfiler:WrapModules(thisAddonName, 'ProfilerFrame', self.ProfilerFrame);
+            NumyFunctionProfiler:WrapModules(thisAddonName, 'DelayedQueue', self.DelayedQueue);
+            self.DelayedQueue:EnableProfiling();
         end
 
-        if C_AddOns.IsAddOnLoaded('BlizzMove') then
-            self:RegisterIntoBlizzMove();
-        end
-        self:SwitchMode(self.db.mode, true);
+        Data:SwitchMode(self.db.mode, true);
         if self.db.enabled then
             self:EnableLogging();
         else
@@ -144,7 +125,7 @@ function NAP:Init()
                 C_CVar.SetCVar('addonProfilerEnabled', '1');
                 if C_AddOnProfiler.IsEnabled() then
                     self:Print('Addon profiling has been enabled.');
-                    if self.ProfilerFrame and self.ProfilerFrame.ProfilingDisabledWarning then
+                    if self.ProfilerFrame.ProfilingDisabledWarning then
                         self.ProfilerFrame.ProfilingDisabledWarning:Hide();
                     end
                 else
@@ -235,19 +216,17 @@ function NAP:SlashCommand(message)
     elseif message == 'graph' then
         self:ToggleGraphFrame();
     elseif message == 'reset' then
-        self:ResetMetrics();
-        if self.ProfilerFrame then
-            self.ProfilerFrame.elapsed = 60;
-        end
+        Data:ResetMetrics();
+        self.ProfilerFrame.elapsed = 60;
         self:Print('All collected data has been reset.');
     elseif message == 'active' then
-        self:SwitchMode(MODE_ACTIVE);
+        Data:SwitchMode(MODE_ACTIVE);
         self:Print('Switched to active mode.');
     elseif message == 'performance' then
-        self:SwitchMode(MODE_PERFORMANCE);
+        Data:SwitchMode(MODE_PERFORMANCE);
         self:Print('Switched to performance mode.');
     elseif message == 'passive' then
-        self:SwitchMode(MODE_PASSIVE);
+        Data:SwitchMode(MODE_PASSIVE);
         self:Print('Switched to passive mode.');
     elseif message == 'fps' or message:match('^fps%s') then
         local argument = message:match('^fps%s+(%S+)');
@@ -436,7 +415,7 @@ end
 function NAP:ADDON_LOADED(addonName)
     if thisAddonName == addonName then
         self:InitDB();
-        self:InitUI();
+        self.ProfilerFrame:Init();
         self:InitMinimapButton();
     end
     if not self.addons[addonName] then return end
@@ -446,7 +425,7 @@ function NAP:ADDON_LOADED(addonName)
     self.loadedAtTick[addonName] = self.tickNumber;
     self.peakMs[addonName] = 0;
     self.snapshots.lastBucket.lastTick[addonName] = {};
-    self.resetBaselineMetrics[addonName] = self:GetCurrentMsSpikeMetricsForAddon(addonName);
+    self.resetBaselineMetrics[addonName] = Data:GetCurrentMsSpikeMetricsForAddon(addonName);
 end
 
 --- Adds the window close on ESC submenu.
@@ -476,7 +455,7 @@ end
 function NAP:CreateSharedSettings(rootDescription)
     local function isSelected() return self.db.excludedAddons[thisAddonName] or false; end
     local function setSelected()
-        self:SetAddonExcluded(thisAddonName, not self.db.excludedAddons[thisAddonName]);
+        Data:SetAddonExcluded(thisAddonName, not self.db.excludedAddons[thisAddonName]);
     end
     local excludeSelf = rootDescription:CreateCheckbox('Exclude AddonProfiler', isSelected, setSelected);
     excludeSelf:SetTitleAndTextTooltip('Exclude AddonProfiler', 'Leave AddonProfiler itself out of the list and the Addon Total.|nYou can exclude any addon by right-clicking it in the list.');
@@ -495,7 +474,7 @@ function NAP:CreateSharedSettings(rootDescription)
         excludedMenu:SetTitleAndTextTooltip('Excluded Addons', 'Uncheck an addon to include it in the list and the Addon Total again.');
         local function isExcluded(addonName) return self.db.excludedAddons[addonName] or false; end
         local function toggleExcluded(addonName)
-            self:SetAddonExcluded(addonName, not self.db.excludedAddons[addonName]);
+            Data:SetAddonExcluded(addonName, not self.db.excludedAddons[addonName]);
         end
         for _, addonName in ipairs(excludedNames) do
             excludedMenu:CreateCheckbox(self:GetAddonTitle(addonName), isExcluded, toggleExcluded, addonName);
@@ -503,7 +482,7 @@ function NAP:CreateSharedSettings(rootDescription)
         excludedMenu:CreateDivider();
         excludedMenu:CreateButton('Include All', function()
             for _, addonName in ipairs(excludedNames) do
-                self:SetAddonExcluded(addonName, false);
+                Data:SetAddonExcluded(addonName, false);
             end
         end);
     end
@@ -546,7 +525,7 @@ function NAP:CreateSharedSettings(rootDescription)
         local function setSelected()
             self.db.persistGraphData = not self.db.persistGraphData;
             if self.db.persistGraphData then
-                self:SaveSnapshotGraphs(); -- graphs that weren't saved while it was off
+                Data:SaveSnapshotGraphs(); -- graphs that weren't saved while it was off
             end
 
             return MenuResponse.Refresh;
@@ -580,7 +559,7 @@ function NAP:EnableLogging()
     self.frozenAt = nil
     self.frozenMetrics = nil
     self.frozenLiveMetrics = nil
-    self:ResetMetrics()
+    Data:ResetMetrics()
     self.dataProvider = nil
 
     self.collectData = true;
@@ -591,7 +570,7 @@ function NAP:EnableLogging()
     self:UpdateMinimapIcon()
 
     self.eventFrame:Show()
-    self:StartPurgeTicker()
+    Data:StartPurgeTicker()
     self:UpdateBudgetAlertTicker()
 
     self.ProfilerFrame.ScrollBox:Flush()
@@ -599,7 +578,7 @@ end
 
 function NAP:DisableLogging()
     self.db.enabled = false
-    self:FreezeMetrics()
+    Data:FreezeMetrics()
 
     self.collectData = false
 
@@ -619,28 +598,16 @@ function NAP:ToggleFrame()
     self.ProfilerFrame:SetShown(not self.ProfilerFrame:IsShown())
 end
 
-function NAP:RegisterIntoBlizzMove()
-    --- @type BlizzMoveAPI?
-    local BlizzMoveAPI = BlizzMoveAPI;
-    if BlizzMoveAPI then
-        BlizzMoveAPI:RegisterAddOnFrames(
-            {
-                [thisAddonName] = {
-                    [self.ProfilerFrame:GetName()] = {
-                        SubFrames = {
-                            [self.ProfilerFrame:GetName() .. '.TitleBar'] = {},
-                            [self.ProfilerFrame:GetName() .. '.Headers'] = {},
-                        },
-                    },
-                    [self.PinContainer:GetName()] = {
-                        SubFrames = {
-                            [self.PinContainer:GetName() .. '.Mover'] = {},
-                        },
-                    },
-                },
-            }
-        )
+function NAP:ToggleGraphFrame()
+    if not self.GraphFrame.state.isInitialized then
+        self.GraphFrame:Init();
     end
+    self.GraphFrame:SetShown(not self.GraphFrame:IsShown());
+end
+
+--- Rebuild the live bins on the next redraw, e.g. after the excluded addons changed.
+function NAP:InvalidateGraph()
+    self.GraphFrame:Invalidate();
 end
 
 function NAP:UpdateMinimapIcon()

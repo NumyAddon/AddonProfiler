@@ -1,4 +1,4 @@
-local _, NAP = ...;
+local thisAddonName, NAP = ...;
 
 local t_insert = table.insert;
 local t_remove = table.remove;
@@ -10,6 +10,10 @@ local math_ceil = math.ceil;
 local math_max = math.max;
 local math_min = math.min;
 local DelayedQueue = NAP.DelayedQueue;
+
+--- @class NAP_Data
+local Data = {};
+NAP.Data = Data;
 
 local C_AddOnProfiler_GetAddOnMetric = C_AddOnProfiler.GetAddOnMetric;
 local C_AddOnProfiler_GetOverallMetric = C_AddOnProfiler.GetOverallMetric;
@@ -62,50 +66,9 @@ NAP.HISTORY_LATEST = HISTORY_LATEST;
 local HISTORY_TIME_RANGES = { 5, 15, 30, 60, 120, 300, 600 } -- 5sec - 10min
 NAP.HISTORY_TIME_RANGES = HISTORY_TIME_RANGES;
 NAP.TOTAL_ADDON_METRICS_KEY = TOTAL_ADDON_METRICS_KEY;
-NAP.currentHistorySelection = {
-    type = HISTORY_TYPE_TIME_RANGE,
-    timeRange = 30,
-    encounterIndex = HISTORY_LATEST,
-    challengeModeIndex = HISTORY_LATEST,
-    combatIndex = HISTORY_LATEST,
-};
-
---- @type table<string, table<string, number>> [addonName] = { [metricName] = value }
-NAP.resetBaselineMetrics = {};
-
-NAP.totalMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
-NAP.loadedAtTick = { [TOTAL_ADDON_METRICS_KEY] = 0 };
-NAP.tickNumber = 0;
-NAP.graphStartTime = math.huge; -- graphs leave out the initial loading screen spike
-NAP.peakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
-NAP.combatPeakMs = nil;
-NAP.encounterPeakMs = nil;
-NAP.challengeModePeakMs = nil;
-NAP.snapshots = {
-    --- @type NAP_Bucket[]
-    buckets = {},
-    --- @type NAP_Bucket # reference to the latest bucket
-    lastBucket = nil,
-};
-do
-    --- @type NAP_Bucket
-    local lastBucket = {
-        tickMap = {},
-        lastTick = {},
-        curTickIndex = 0;
-    };
-    NAP.snapshots.buckets[1] = lastBucket;
-    NAP.snapshots.lastBucket = lastBucket;
-end
 
 local MAX_SAVED_SNAPSHOTS_PER_TYPE = 20;
-
---- @type NAP_EncounterSnapshot[]
-NAP.encounterSnapshots = {};
---- @type NAP_ChallengeModeSnapshot[]
-NAP.challengeModeSnapshots = {};
---- @type NAP_CombatSnapshot[]
-NAP.combatSnapshots = {};
+local BUCKET_CUTOFF = 2000; -- rather arbitrary number, but interestingly, the lower your fps, the less often actual work will be performed to purge old data ^^
 
 --- collect all available data
 local MODE_ACTIVE = 'active';
@@ -157,49 +120,109 @@ NAP.HEADER_IDS = HEADER_IDS;
 NAP.ORDER_ASC = ORDER_ASC;
 NAP.ORDER_DESC = ORDER_DESC;
 
---- @type table<string, NAP_AddonInfo>
-NAP.addons = {};
---- @type table<string, boolean> # list of addon names
-NAP.loadedAddons = {};
-
 local ADDON_PROFILING_DISABLED_WARNING =
     "Addon Profling is disabled, perhaps you installed a weakaura similar to wago.io/DisableCPUProfiling. Remove it to use this addon."
     .. "\n"
     .. ("Click %shere%s to enable addon profiling again."):format("|cff71d5ff|Haddon:NumyAddonProfiler:addonProfilerEnabled|h[", "]|h|r");
 NAP.ADDON_PROFILING_DISABLED_WARNING = ADDON_PROFILING_DISABLED_WARNING;
 
-function NAP:SwitchMode(newMode, force)
-    if newMode == self.db.mode and not force then
+local MAX_POINTS = 300;
+local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
+local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
+local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
+local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
+local REAL_TOTAL_KEY = '\00realtotal\00'; -- the total including the excluded addons, so it can be recomputed for other exclusions
+local SELECTION_TOTAL_KEY = '\00selection\00'; -- the shown addons added up frame by frame, for exact peaks
+--- @type table<string, true> # the graph bins' keys that aren't an addon
+local NON_ADDON_KEYS = { [TOTAL_ADDON_METRICS_KEY] = true, [REAL_TOTAL_KEY] = true, [SELECTION_TOTAL_KEY] = true };
+NAP.GRAPH_SELECTION_TOTAL_KEY = SELECTION_TOTAL_KEY;
+NAP.GRAPH_FPS_KEY = '\00fps\00';
+NAP.GRAPH_FRAME_TIME_KEY = '\00frametime\00'; -- the framerate on the CPU time graphs, as ms per frame or as plain FPS
+local NO_ADDONS = {};
+
+local US_PER_MS = 1000;
+local US_PER_SECOND = 1000000;
+
+NAP.currentHistorySelection = {
+    type = HISTORY_TYPE_TIME_RANGE,
+    timeRange = 30,
+    encounterIndex = HISTORY_LATEST,
+    challengeModeIndex = HISTORY_LATEST,
+    combatIndex = HISTORY_LATEST,
+};
+
+--- @type table<string, table<string, number>> [addonName] = { [metricName] = value }
+NAP.resetBaselineMetrics = {};
+
+NAP.totalMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+NAP.loadedAtTick = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+NAP.tickNumber = 0;
+NAP.graphStartTime = math.huge; -- graphs leave out the initial loading screen spike
+NAP.peakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+NAP.combatPeakMs = nil;
+NAP.encounterPeakMs = nil;
+NAP.challengeModePeakMs = nil;
+NAP.snapshots = {
+    --- @type NAP_Bucket[]
+    buckets = {},
+    --- @type NAP_Bucket # reference to the latest bucket
+    lastBucket = nil,
+};
+do
+    --- @type NAP_Bucket
+    local lastBucket = {
+        tickMap = {},
+        lastTick = {},
+        curTickIndex = 0;
+    };
+    NAP.snapshots.buckets[1] = lastBucket;
+    NAP.snapshots.lastBucket = lastBucket;
+end
+
+--- @type NAP_EncounterSnapshot[]
+NAP.encounterSnapshots = {};
+--- @type NAP_ChallengeModeSnapshot[]
+NAP.challengeModeSnapshots = {};
+--- @type NAP_CombatSnapshot[]
+NAP.combatSnapshots = {};
+
+--- @type table<string, NAP_AddonInfo>
+NAP.addons = {};
+--- @type table<string, boolean> # list of addon names
+NAP.loadedAddons = {};
+
+function Data:SwitchMode(newMode, force)
+    if newMode == NAP.db.mode and not force then
         return;
     end
-    self.db.mode = newMode;
+    NAP.db.mode = newMode;
     if newMode == MODE_ACTIVE then
-        self.eventFrame:SetScript('OnUpdate', function() self:OnUpdateActiveMode() end);
+        NAP.eventFrame:SetScript('OnUpdate', function() self:OnUpdateActiveMode() end);
     elseif newMode == MODE_PERFORMANCE then
-        self.eventFrame:SetScript('OnUpdate', function() self:OnUpdatePerformanceMode() end);
+        NAP.eventFrame:SetScript('OnUpdate', function() self:OnUpdatePerformanceMode() end);
     elseif newMode == MODE_PASSIVE then
-        self.eventFrame:SetScript('OnUpdate', nil);
+        NAP.eventFrame:SetScript('OnUpdate', nil);
     end
     self:ResetMetrics();
-    self:UpdateBudgetAlertTicker();
-    self.ProfilerFrame:RefreshActiveColumns();
-    self.ProfilerFrame:UpdateHeaders();
-    self.ProfilerFrame:UpdateHistoryRangeText();
-    self.ProfilerFrame.ModeDropdown:Hide();
-    self.ProfilerFrame.ModeDropdown:Show(); -- updates selection text
-    self:InvalidateGraph();
+    NAP:UpdateBudgetAlertTicker();
+    NAP.ProfilerFrame:RefreshActiveColumns();
+    NAP.ProfilerFrame:UpdateHeaders();
+    NAP.ProfilerFrame:UpdateHistoryRangeText();
+    NAP.ProfilerFrame.ModeDropdown:Hide();
+    NAP.ProfilerFrame.ModeDropdown:Show(); -- updates selection text
+    NAP:InvalidateGraph();
     RunNextFrame(function()
-        self.ProfilerFrame.Headers:UpdateArrow();
-        self.ProfilerFrame:UpdateSortComparator();
-        if self.ProfilerFrame:IsShown() then
-            self.ProfilerFrame:DoUpdate(true);
+        NAP.ProfilerFrame.Headers:UpdateArrow();
+        NAP.ProfilerFrame:UpdateSortComparator();
+        if NAP.ProfilerFrame:IsShown() then
+            NAP.ProfilerFrame:DoUpdate(true);
         end
     end);
 end
 
 --- the initial loading screen, since it can include seconds of init work, which is better spotted/handled in spike metrics anyway
-function NAP:StartGraphAfterLoadingScreen()
-    if self.graphStartTime ~= math.huge then return; end
+function Data:StartGraphAfterLoadingScreen()
+    if NAP.graphStartTime ~= math.huge then return; end
 
     local frameTime, framesLeft = GetTime(), 2;
     local function waitFrame()
@@ -207,7 +230,7 @@ function NAP:StartGraphAfterLoadingScreen()
         if now ~= frameTime then -- same GetTime = same tick
             frameTime, framesLeft = now, framesLeft - 1;
             if framesLeft == 0 then
-                self.graphStartTime = now;
+                NAP.graphStartTime = now;
 
                 return;
             end
@@ -217,18 +240,18 @@ function NAP:StartGraphAfterLoadingScreen()
     RunNextFrame(waitFrame);
 end
 
-function NAP:OnUpdateActiveMode()
-    self.tickNumber = self.tickNumber + 1;
+function Data:OnUpdateActiveMode()
+    NAP.tickNumber = NAP.tickNumber + 1;
 
-    local lastBucket = self.snapshots.lastBucket;
+    local lastBucket = NAP.snapshots.lastBucket;
 
     local curTickIndex = lastBucket.curTickIndex + 1;
     lastBucket.curTickIndex = curTickIndex;
     lastBucket.tickMap[curTickIndex] = GetTime();
 
     local lastTick = lastBucket.lastTick;
-    local totalMs = self.totalMs;
-    local peakMs = self.peakMs;
+    local totalMs = NAP.totalMs;
+    local peakMs = NAP.peakMs;
 
     local overallLastTickMs = C_AddOnProfiler_GetOverallMetric(Enum_AddOnProfilerMetric_LastTime);
     if overallLastTickMs > 0 then
@@ -239,7 +262,7 @@ function NAP:OnUpdateActiveMode()
         end
     end
 
-    for addonName in pairs(self.loadedAddons) do
+    for addonName in pairs(NAP.loadedAddons) do
         local lastTickMs = C_AddOnProfiler_GetAddOnMetric(addonName, Enum_AddOnProfilerMetric_LastTime);
         if lastTickMs > 0 then
             totalMs[addonName] = totalMs[addonName] + lastTickMs;
@@ -254,14 +277,14 @@ end
 --- performance mode OnUpdate script
 --- right now the only difference is that it doesn't store the lastTickMs
 --- more differences might come up in the future
-function NAP:OnUpdatePerformanceMode()
-    self.tickNumber = self.tickNumber + 1;
+function Data:OnUpdatePerformanceMode()
+    NAP.tickNumber = NAP.tickNumber + 1;
 
-    local totalMs = self.totalMs;
-    local peakMs = self.peakMs;
-    local combatPeakMs = self.combatPeakMs;
-    local encounterPeakMs = self.encounterPeakMs;
-    local challengeModePeakMs = self.challengeModePeakMs;
+    local totalMs = NAP.totalMs;
+    local peakMs = NAP.peakMs;
+    local combatPeakMs = NAP.combatPeakMs;
+    local encounterPeakMs = NAP.encounterPeakMs;
+    local challengeModePeakMs = NAP.challengeModePeakMs;
 
     local overallLastTickMs = C_AddOnProfiler_GetOverallMetric(Enum_AddOnProfilerMetric_LastTime);
     if overallLastTickMs > 0 then
@@ -280,7 +303,7 @@ function NAP:OnUpdatePerformanceMode()
         end
     end
 
-    for addonName in pairs(self.loadedAddons) do
+    for addonName in pairs(NAP.loadedAddons) do
         local lastTickMs = C_AddOnProfiler_GetAddOnMetric(addonName, Enum_AddOnProfilerMetric_LastTime);
         if lastTickMs > 0 then
             totalMs[addonName] = totalMs[addonName] + lastTickMs;
@@ -300,14 +323,14 @@ function NAP:OnUpdatePerformanceMode()
     end
 end
 
-function NAP:InitNewBucket()
+function Data:InitNewBucket()
     local lastBucket = { curTickIndex = 0, tickMap = {}, lastTick = { [TOTAL_ADDON_METRICS_KEY] = {} } };
-    for addonName in pairs(self.loadedAddons) do
+    for addonName in pairs(NAP.loadedAddons) do
         lastBucket.lastTick[addonName] = {};
     end
 
-    t_insert(self.snapshots.buckets, lastBucket);
-    self.snapshots.lastBucket = lastBucket;
+    t_insert(NAP.snapshots.buckets, lastBucket);
+    NAP.snapshots.lastBucket = lastBucket;
 
     return lastBucket;
 end
@@ -317,7 +340,7 @@ end
 --- @param endTime number? # nil for up to the latest tick
 --- @return number? fromIndex # nil if no tick falls within the range
 --- @return number? toIndex
-function NAP:FindTickRange(bucket, startTime, endTime)
+function Data:FindTickRange(bucket, startTime, endTime)
     local tickMap = bucket.tickMap;
     local lastIndex = bucket.curTickIndex;
     if lastIndex < 1 or not tickMap[lastIndex] or tickMap[lastIndex] < startTime then
@@ -347,7 +370,7 @@ end
 
 --- @param peakTime table<string, number> # addonName -> ms
 --- @param lastTicks table<number, number> # tickIndex -> ms
-local function addPeak(peakTime, addonName, lastTicks, fromIndex, toIndex)
+function Data:AddPeak(peakTime, addonName, lastTicks, fromIndex, toIndex)
     local peak = peakTime[addonName] or 0;
     for tickIndex = fromIndex, toIndex do
         local ms = lastTicks[tickIndex];
@@ -360,12 +383,12 @@ end
 
 --- Active mode doesn't track snapshot peaks per frame; they're read from the buckets before these are discarded, and when the snapshot closes
 --- @param lastBucketIndex number # buckets 1 through lastBucketIndex are about to be discarded
-function NAP:AddBucketPeaksToOpenSnapshots(lastBucketIndex)
+function Data:AddBucketPeaksToOpenSnapshots(lastBucketIndex)
     local buckets = {};
     for bucketIndex = 1, lastBucketIndex do
-        buckets[bucketIndex] = self.snapshots.buckets[bucketIndex];
+        buckets[bucketIndex] = NAP.snapshots.buckets[bucketIndex];
     end
-    for _, collection in ipairs({ self.combatSnapshots, self.encounterSnapshots, self.challengeModeSnapshots }) do
+    for _, collection in ipairs({ NAP.combatSnapshots, NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         local latest = collection[#collection];
         local snapshot = latest and latest.snapshot;
         if snapshot and not snapshot.isComplete and snapshot.peakTime then
@@ -374,16 +397,15 @@ function NAP:AddBucketPeaksToOpenSnapshots(lastBucketIndex)
     end
 end
 
-local BUCKET_CUTOFF = 2000; -- rather arbitrary number, but interestingly, the lower your fps, the less often actual work will be performed to purge old data ^^
-function NAP:PurgeOldData()
-    if self.db.mode ~= MODE_ACTIVE then -- only active mode uses buckets
+function Data:PurgeOldData()
+    if NAP.db.mode ~= MODE_ACTIVE then -- only active mode uses buckets
         return;
     end
-    if self.snapshots.lastBucket.curTickIndex > BUCKET_CUTOFF then
+    if NAP.snapshots.lastBucket.curTickIndex > BUCKET_CUTOFF then
         self:InitNewBucket();
     end
 
-    local buckets = self.snapshots.buckets
+    local buckets = NAP.snapshots.buckets
     local firstBucket = buckets[1];
     if not buckets[2] or not firstBucket.tickMap[1] then
         return;
@@ -411,78 +433,78 @@ function NAP:PurgeOldData()
     end
 end
 
-function NAP:PLAYER_REGEN_DISABLED()
+function Data:PLAYER_REGEN_DISABLED()
     self:StopPurgeTicker();
-    if not self:IsLogging() then return; end
+    if not NAP:IsLogging() then return; end
 
-    if self.db.mode ~= MODE_PASSIVE then
-        self.combatPeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+    if NAP.db.mode ~= MODE_PASSIVE then
+        NAP.combatPeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
     end
-    self.combatSnapshots = {
+    NAP.combatSnapshots = {
         { -- might add a list of combat snapshots in the future, for now it's just 1
-            snapshot = self:InitNewSnapshot(self.combatPeakMs),
+            snapshot = self:InitNewSnapshot(NAP.combatPeakMs),
         },
     };
 end
 
-function NAP:PLAYER_REGEN_ENABLED()
-    self:PrintHeldBudgetAlerts();
-    if self:IsLogging() then
+function Data:PLAYER_REGEN_ENABLED()
+    NAP:PrintHeldBudgetAlerts();
+    if NAP:IsLogging() then
         self:StartPurgeTicker();
     end
 
-    local snapshot = self.combatSnapshots[#self.combatSnapshots];
+    local snapshot = NAP.combatSnapshots[#NAP.combatSnapshots];
     if not snapshot then
-        if self:IsLogging() then self:Print('Combat ended without matching combat start'); end
+        if NAP:IsLogging() then NAP:Print('Combat ended without matching combat start'); end
         return;
     end
     if snapshot.snapshot.isComplete then return; end
 
     self:CloseSnapshot(snapshot.snapshot);
-    self.combatPeakMs = nil
+    NAP.combatPeakMs = nil
     self:BuildSnapshotGraph(snapshot.snapshot);
 end
 
-function NAP:ENCOUNTER_START(encounterID, encounterName, difficultyID, _)
+function Data:ENCOUNTER_START(encounterID, encounterName, difficultyID, _)
     local instanceType = select(2, GetDifficultyInfo(difficultyID));
-    if (instanceType ~= 'raid' and instanceType ~= 'party') or not self:IsLogging() then return; end
-    if self.db.mode ~= MODE_PASSIVE then
-        self.encounterPeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+    if (instanceType ~= 'raid' and instanceType ~= 'party') or not NAP:IsLogging() then return; end
+    if NAP.db.mode ~= MODE_PASSIVE then
+        NAP.encounterPeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
     end
     --- @type NAP_EncounterSnapshot
     local snapshot = {
         encounterID = encounterID,
         name = encounterName,
-        snapshot = self:InitNewSnapshot(self.encounterPeakMs),
+        snapshot = self:InitNewSnapshot(NAP.encounterPeakMs),
         kill = false,
         isCurrentSession = true,
     };
-    t_insert(self.encounterSnapshots, snapshot);
+    t_insert(NAP.encounterSnapshots, snapshot);
 end
 
-function NAP:ENCOUNTER_END(encounterID, _, difficultyID, _, success)
+function Data:ENCOUNTER_END(encounterID, _, difficultyID, _, success)
     local instanceType = select(2, GetDifficultyInfo(difficultyID));
     if (instanceType ~= 'raid' and instanceType ~= 'party') then return; end
-    local snapshot = self.encounterSnapshots[#self.encounterSnapshots];
+    local snapshot = NAP.encounterSnapshots[#NAP.encounterSnapshots];
     if not snapshot or snapshot.encounterID ~= encounterID then
-        if self:IsLogging() then self:Print('Encounter ended without matching encounter start'); end
+        if NAP:IsLogging() then NAP:Print('Encounter ended without matching encounter start'); end
         return;
     end
     if snapshot.snapshot.isComplete then return; end
     snapshot.kill = success == 1;
 
     self:CloseSnapshot(snapshot.snapshot);
-    self.encounterPeakMs = nil;
+    NAP.encounterPeakMs = nil;
     self:BuildSnapshotGraph(snapshot.snapshot);
-    if #self.encounterSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
-        t_remove(self.encounterSnapshots, 1);
+    if #NAP.encounterSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
+        t_remove(NAP.encounterSnapshots, 1);
     end
 end
 
-function NAP:CHALLENGE_MODE_START()
-    if not self:IsLogging() then return; end
-    if self.db.mode ~= MODE_PASSIVE then
-        self.challengeModePeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
+function Data:CHALLENGE_MODE_START()
+    if not NAP:IsLogging() then return; end
+    if NAP.db.mode ~= MODE_PASSIVE then
+        NAP.challengeModePeakMs = { [TOTAL_ADDON_METRICS_KEY] = 0 };
     end
     local mapID = C_ChallengeMode.GetActiveChallengeMapID() --[[@as number]];
     --- @type NAP_ChallengeModeSnapshot
@@ -490,97 +512,97 @@ function NAP:CHALLENGE_MODE_START()
         mapID = mapID,
         mapName = C_ChallengeMode.GetMapUIInfo(mapID) or 'unknown',
         level = C_ChallengeMode.GetActiveKeystoneInfo(),
-        snapshot = self:InitNewSnapshot(self.challengeModePeakMs),
+        snapshot = self:InitNewSnapshot(NAP.challengeModePeakMs),
         completed = false,
         isCurrentSession = true,
     };
-    t_insert(self.challengeModeSnapshots, snapshot);
+    t_insert(NAP.challengeModeSnapshots, snapshot);
 
-    self.eventFrame:RegisterEvent('PLAYER_LEAVING_WORLD');
+    NAP.eventFrame:RegisterEvent('PLAYER_LEAVING_WORLD');
 end
 
-function NAP:PLAYER_ENTERING_WORLD()
+function Data:PLAYER_ENTERING_WORLD()
     if not C_ChallengeMode.IsChallengeModeActive() then return; end
 
     -- challenge mode snapshots are closed when zoning out, so we start a new one if we zone back in to an in-progress challenge mode
     self:CHALLENGE_MODE_START();
 end
 
-function NAP:CHALLENGE_MODE_COMPLETED()
-    self.eventFrame:UnregisterEvent('PLAYER_LEAVING_WORLD');
-    local snapshot = self.challengeModeSnapshots[#self.challengeModeSnapshots];
+function Data:CHALLENGE_MODE_COMPLETED()
+    NAP.eventFrame:UnregisterEvent('PLAYER_LEAVING_WORLD');
+    local snapshot = NAP.challengeModeSnapshots[#NAP.challengeModeSnapshots];
     if not snapshot then
-        if self:IsLogging() then self:Print('Challenge mode ended without matching start'); end
+        if NAP:IsLogging() then NAP:Print('Challenge mode ended without matching start'); end
         return;
     end
     if snapshot.snapshot.isComplete then return; end
     snapshot.completed = true;
 
     self:CloseSnapshot(snapshot.snapshot);
-    self.challengeModePeakMs = nil;
+    NAP.challengeModePeakMs = nil;
     self:BuildSnapshotGraph(snapshot.snapshot);
-    if #self.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
-        t_remove(self.challengeModeSnapshots, 1);
+    if #NAP.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
+        t_remove(NAP.challengeModeSnapshots, 1);
     end
 end
 
-function NAP:PLAYER_LEAVING_WORLD()
-    self.eventFrame:UnregisterEvent('PLAYER_LEAVING_WORLD');
+function Data:PLAYER_LEAVING_WORLD()
+    NAP.eventFrame:UnregisterEvent('PLAYER_LEAVING_WORLD');
 
-    local snapshot = self.challengeModeSnapshots[#self.challengeModeSnapshots];
+    local snapshot = NAP.challengeModeSnapshots[#NAP.challengeModeSnapshots];
     if not snapshot then
-        if self:IsLogging() then self:Print('Challenge mode ended without matching start'); end
+        if NAP:IsLogging() then NAP:Print('Challenge mode ended without matching start'); end
         return;
     end
     if snapshot.snapshot.isComplete then return; end
 
     self:CloseSnapshot(snapshot.snapshot);
-    self.challengeModePeakMs = nil;
+    NAP.challengeModePeakMs = nil;
     self:BuildSnapshotGraph(snapshot.snapshot);
-    if #self.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
-        t_remove(self.challengeModeSnapshots, 1);
+    if #NAP.challengeModeSnapshots > MAX_SAVED_SNAPSHOTS_PER_TYPE then
+        t_remove(NAP.challengeModeSnapshots, 1);
     end
 end
 
-function NAP:StartPurgeTicker()
-    if self.purgerTicker then
-        self.purgerTicker:Cancel()
+function Data:StartPurgeTicker()
+    if NAP.purgerTicker then
+        NAP.purgerTicker:Cancel()
     end
     -- continuously purge older entries
-    self.purgerTicker = C_Timer.NewTicker(5, function() self:PurgeOldData() end)
+    NAP.purgerTicker = C_Timer.NewTicker(5, function() self:PurgeOldData() end)
 end
 
-function NAP:StopPurgeTicker()
-    if self.purgerTicker then
-        self.purgerTicker:Cancel()
-        self.purgerTicker = nil
+function Data:StopPurgeTicker()
+    if NAP.purgerTicker then
+        NAP.purgerTicker:Cancel()
+        NAP.purgerTicker = nil
     end
 end
 
-function NAP:ResetMetrics()
-    self.resetBaselineMetrics = self:GetCurrentMsSpikeMetrics();
-    self.tickNumber = 0;
-    self.resetTime = GetTime();
-    self:AddBucketPeaksToOpenSnapshots(#self.snapshots.buckets);
-    self:AddBucketsToOpenSnapshotGraphs(#self.snapshots.buckets);
-    self.snapshots.buckets = {};
+function Data:ResetMetrics()
+    NAP.resetBaselineMetrics = self:GetCurrentMsSpikeMetrics();
+    NAP.tickNumber = 0;
+    NAP.resetTime = GetTime();
+    self:AddBucketPeaksToOpenSnapshots(#NAP.snapshots.buckets);
+    self:AddBucketsToOpenSnapshotGraphs(#NAP.snapshots.buckets);
+    NAP.snapshots.buckets = {};
     self:InitNewBucket();
-    for addonName in pairs(self.loadedAddons) do
-        self.totalMs[addonName] = 0;
-        self.peakMs[addonName] = 0;
-        self.loadedAtTick[addonName] = 0;
+    for addonName in pairs(NAP.loadedAddons) do
+        NAP.totalMs[addonName] = 0;
+        NAP.peakMs[addonName] = 0;
+        NAP.loadedAtTick[addonName] = 0;
     end
-    self.totalMs[TOTAL_ADDON_METRICS_KEY] = 0;
-    self.peakMs[TOTAL_ADDON_METRICS_KEY] = 0;
-    if self.frozenAt then
+    NAP.totalMs[TOTAL_ADDON_METRICS_KEY] = 0;
+    NAP.peakMs[TOTAL_ADDON_METRICS_KEY] = 0;
+    if NAP.frozenAt then
         self:FreezeMetrics(); -- otherwise the new baseline is newer than the frozen values
     end
 end
 
-function NAP:FreezeMetrics()
-    self.frozenAt = GetTime();
-    self.frozenMetrics = self:GetCurrentMsSpikeMetrics();
-    self.frozenLiveMetrics = {
+function Data:FreezeMetrics()
+    NAP.frozenAt = GetTime();
+    NAP.frozenMetrics = self:GetCurrentMsSpikeMetrics();
+    NAP.frozenLiveMetrics = {
         [Enum_AddOnProfilerMetric_EncounterAverageTime] = self:GetCurrentMetrics(Enum_AddOnProfilerMetric_EncounterAverageTime),
         [Enum_AddOnProfilerMetric_RecentAverageTime] = self:GetCurrentMetrics(Enum_AddOnProfilerMetric_RecentAverageTime),
         [Enum_AddOnProfilerMetric_PeakTime] = self:GetCurrentMetrics(Enum_AddOnProfilerMetric_PeakTime),
@@ -589,31 +611,31 @@ end
 
 --- @param peakMsTable nil|table<string, number>
 --- @return NAP_PartialSnapshot
-function NAP:InitNewSnapshot(peakMsTable)
+function Data:InitNewSnapshot(peakMsTable)
     return {
         startMetrics = self:GetCurrentMsSpikeMetrics(),
         startTime = GetTime(),
-        startTick = self.tickNumber,
-        startTotal = self.db.mode ~= MODE_PASSIVE and CopyTable(self.totalMs) or {},
+        startTick = NAP.tickNumber,
+        startTotal = NAP.db.mode ~= MODE_PASSIVE and CopyTable(NAP.totalMs) or {},
         peakTime = peakMsTable,
         isComplete = false,
     };
 end
 
 --- @param snapshot NAP_PartialSnapshot
-function NAP:CloseSnapshot(snapshot)
+function Data:CloseSnapshot(snapshot)
     --- @type NAP_Snapshot
     local closedSnapshot = snapshot
     closedSnapshot.endMetrics = self:GetCurrentMsSpikeMetrics();
     closedSnapshot.endTime = GetTime();
-    closedSnapshot.endTick = self.tickNumber;
+    closedSnapshot.endTick = NAP.tickNumber;
 
     closedSnapshot.bossAvg = self:GetCurrentMetrics(Enum_AddOnProfilerMetric_EncounterAverageTime);
     closedSnapshot.recentAvg = self:GetCurrentMetrics(Enum_AddOnProfilerMetric_RecentAverageTime);
 
     closedSnapshot.total = {};
-    if self.db.mode ~= MODE_PASSIVE then
-        for addonName, endTotal in pairs(self.totalMs) do
+    if NAP.db.mode ~= MODE_PASSIVE then
+        for addonName, endTotal in pairs(NAP.totalMs) do
             closedSnapshot.total[addonName] = endTotal - (closedSnapshot.startTotal[addonName] or 0);
         end
     end
@@ -621,7 +643,7 @@ function NAP:CloseSnapshot(snapshot)
 
     -- in passive mode, peaks aren't tracked per snapshot; fall back to blizzard's session peak
     closedSnapshot.peakTime = closedSnapshot.peakTime or self:GetCurrentMetrics(Enum_AddOnProfilerMetric_PeakTime);
-    self:AddBucketPeaksToSnapshot(closedSnapshot, self.snapshots.buckets);
+    self:AddBucketPeaksToSnapshot(closedSnapshot, NAP.snapshots.buckets);
 
     closedSnapshot.isComplete = true;
 end
@@ -629,7 +651,7 @@ end
 --- Reads the peaks of the snapshot's ticks in the buckets, spread over frames to avoid a hitch after a long fight
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
 --- @param buckets NAP_Bucket[]
-function NAP:AddBucketPeaksToSnapshot(snapshot, buckets)
+function Data:AddBucketPeaksToSnapshot(snapshot, buckets)
     local tickRanges = {};
     local addonNames = {};
     for _, bucket in ipairs(buckets) do
@@ -650,7 +672,7 @@ function NAP:AddBucketPeaksToSnapshot(snapshot, buckets)
             for _, range in ipairs(tickRanges) do
                 local lastTicks = range.lastTick[addonName];
                 if lastTicks then
-                    addPeak(snapshot.peakTime, addonName, lastTicks, range.fromIndex, range.toIndex);
+                    self:AddPeak(snapshot.peakTime, addonName, lastTicks, range.fromIndex, range.toIndex);
                 end
             end
         until debugprofilestop() > stopAt;
@@ -659,13 +681,13 @@ function NAP:AddBucketPeaksToSnapshot(snapshot, buckets)
     end);
 end
 
-function NAP:GetCurrentMsSpikeMetrics()
+function Data:GetCurrentMsSpikeMetrics()
     local currentMetrics = {};
     currentMetrics[TOTAL_ADDON_METRICS_KEY] = {};
     for metric, ms in pairs(resettableMetrics) do
         currentMetrics[TOTAL_ADDON_METRICS_KEY][ms] = C_AddOnProfiler_GetOverallMetric(metric);
     end
-    for addonName in pairs(self.loadedAddons) do
+    for addonName in pairs(NAP.loadedAddons) do
         currentMetrics[addonName] = {};
         for metric, ms in pairs(resettableMetrics) do
             currentMetrics[addonName][ms] = C_AddOnProfiler_GetAddOnMetric(addonName, metric);
@@ -675,7 +697,7 @@ function NAP:GetCurrentMsSpikeMetrics()
     return currentMetrics;
 end
 
-function NAP:GetCurrentMsSpikeMetricsForAddon(addonName)
+function Data:GetCurrentMsSpikeMetricsForAddon(addonName)
     local currentMetrics = {};
     if TOTAL_ADDON_METRICS_KEY == addonName then
         for metric, ms in pairs(resettableMetrics) do
@@ -692,10 +714,10 @@ end
 
 --- @param metric any # Enum.AddOnProfilerMetric
 --- @return table<string, number> # addonName -> metricValue
-function NAP:GetCurrentMetrics(metric)
+function Data:GetCurrentMetrics(metric)
     local currentMetrics = {};
     currentMetrics[TOTAL_ADDON_METRICS_KEY] = C_AddOnProfiler_GetOverallMetric(metric);
-    for addonName in pairs(self.loadedAddons) do
+    for addonName in pairs(NAP.loadedAddons) do
         currentMetrics[addonName] = C_AddOnProfiler_GetAddOnMetric(addonName, metric);
     end
 
@@ -706,8 +728,8 @@ end
 --- @param addonName string
 --- @param metric Enum.AddOnProfilerMetric
 --- @return number
-function NAP:GetLiveMetric(addonName, metric)
-    local frozenLiveMetrics = self.frozenLiveMetrics;
+function Data:GetLiveMetric(addonName, metric)
+    local frozenLiveMetrics = NAP.frozenLiveMetrics;
     if frozenLiveMetrics then
         return frozenLiveMetrics[metric] and frozenLiveMetrics[metric][addonName] or 0;
     end
@@ -718,39 +740,39 @@ function NAP:GetLiveMetric(addonName, metric)
     return C_AddOnProfiler_GetAddOnMetric(addonName, metric);
 end
 
-function NAP:PersistHistorySelection()
-    self.db.historySelectionType = self.currentHistorySelection.type;
-    self.db.historySelectionTimeRange = self.currentHistorySelection.timeRange;
+function Data:PersistHistorySelection()
+    NAP.db.historySelectionType = NAP.currentHistorySelection.type;
+    NAP.db.historySelectionTimeRange = NAP.currentHistorySelection.timeRange;
 end
 
 --- @return string historyType
 --- @return number|nil historyIndex # combatIndex, encounterIndex, or timeRange
-function NAP:GetActiveHistoryRange()
-    local type = self.currentHistorySelection.type;
-    if HISTORY_TYPE_TIME_RANGE == type and self.db.mode ~= MODE_ACTIVE then
+function Data:GetActiveHistoryRange()
+    local type = NAP.currentHistorySelection.type;
+    if HISTORY_TYPE_TIME_RANGE == type and NAP.db.mode ~= MODE_ACTIVE then
         type = HISTORY_TYPE_SINCE_RESET;
     end
 
     if HISTORY_TYPE_SINCE_RESET == type then
         return HISTORY_TYPE_SINCE_RESET, nil;
     elseif HISTORY_TYPE_COMBAT == type then
-        return HISTORY_TYPE_COMBAT, self.currentHistorySelection.combatIndex;
+        return HISTORY_TYPE_COMBAT, NAP.currentHistorySelection.combatIndex;
     elseif HISTORY_TYPE_ENCOUNTER == type then
-        return HISTORY_TYPE_ENCOUNTER, self.currentHistorySelection.encounterIndex;
+        return HISTORY_TYPE_ENCOUNTER, NAP.currentHistorySelection.encounterIndex;
     elseif HISTORY_TYPE_CHALLENGE_MODE == type then
-        return HISTORY_TYPE_CHALLENGE_MODE, self.currentHistorySelection.challengeModeIndex;
+        return HISTORY_TYPE_CHALLENGE_MODE, NAP.currentHistorySelection.challengeModeIndex;
     end
 
     -- if something went wrong, default to time range
-    return HISTORY_TYPE_TIME_RANGE, self.currentHistorySelection.timeRange;
+    return HISTORY_TYPE_TIME_RANGE, NAP.currentHistorySelection.timeRange;
 end
 
 --- @param forceUpdate boolean
 --- @return table<NAP_Bucket, number>? bucketsWithinHistory
 --- @return table? overallSnapshotOverrides # only nil if there's no update to the dataprovider
 --- @return number? applicationTotalMs
-function NAP:PrepareFilteredData(forceUpdate)
-    local now = self.frozenAt or GetTime();
+function Data:PrepareFilteredData(forceUpdate)
+    local now = NAP.frozenAt or GetTime();
 
     local historyType, historyIndex = self:GetActiveHistoryRange();
     local timestampOffset = 0;
@@ -760,34 +782,34 @@ function NAP:PrepareFilteredData(forceUpdate)
 
     local minTimestamp = now - timestampOffset;
 
-    local prevTimestamp = self.minTimeStamp;
-    local prevMatch = self.prevMatch;
-    local prevHistoryType = self.prevHistoryType;
-    local prevHistoryIndex = self.prevHistoryIndex;
+    local prevTimestamp = NAP.minTimeStamp;
+    local prevMatch = NAP.prevMatch;
+    local prevHistoryType = NAP.prevHistoryType;
+    local prevHistoryIndex = NAP.prevHistoryIndex;
 
     if
         not forceUpdate
         and prevTimestamp == minTimestamp
-        and prevMatch == self.curMatch
+        and prevMatch == NAP.curMatch
         and prevHistoryType == historyType
         and prevHistoryIndex == historyIndex
     then
         return nil;
     end
 
-    self.dataProvider = nil;
-    self.minTimeStamp = minTimestamp;
-    self.prevMatch = self.curMatch;
-    self.prevHistoryType = historyType;
-    self.prevHistoryIndex = historyIndex;
+    NAP.dataProvider = nil;
+    NAP.minTimeStamp = minTimestamp;
+    NAP.prevMatch = NAP.curMatch;
+    NAP.prevHistoryType = historyType;
+    NAP.prevHistoryIndex = historyIndex;
 
-    local filteredData, displayNothing, bucketsWithinHistory, overallSnapshotOverrides, applicationTotalMs = self:CollectData(self.loadedAddons, self.curMatch, true);
+    local filteredData, displayNothing, bucketsWithinHistory, overallSnapshotOverrides, applicationTotalMs = self:CollectData(NAP.loadedAddons, NAP.curMatch, true);
 
-    self.ProfilerFrame.NoDataText:SetShown(displayNothing);
+    NAP.ProfilerFrame.NoDataText:SetShown(displayNothing);
 
-    self.dataProvider = CreateDataProvider(filteredData)
-    if self.sortComparator then
-        self.dataProvider:SetSortComparator(self.sortComparator)
+    NAP.dataProvider = CreateDataProvider(filteredData)
+    if NAP.sortComparator then
+        NAP.dataProvider:SetSortComparator(NAP.sortComparator)
     end
 
     return bucketsWithinHistory, overallSnapshotOverrides, applicationTotalMs;
@@ -796,7 +818,7 @@ end
 --- @param collection NAP_SnapshotCollection[]
 --- @param preferredIndex number
 --- @return NAP_Snapshot|nil
-function NAP:GetSnapshotFromCollection(collection, preferredIndex)
+function Data:GetSnapshotFromCollection(collection, preferredIndex)
     local index = preferredIndex;
     if index == HISTORY_LATEST then
         index = #collection;
@@ -813,10 +835,10 @@ function NAP:GetSnapshotFromCollection(collection, preferredIndex)
 end
 
 --- @return string[]? excludedAddons # nil if no loaded addon is excluded
-function NAP:GetExcludedLoadedAddons()
+function Data:GetExcludedLoadedAddons()
     local excludedAddons;
-    for addonName in pairs(self.db.excludedAddons) do
-        if self.loadedAddons[addonName] then
+    for addonName in pairs(NAP.db.excludedAddons) do
+        if NAP.loadedAddons[addonName] then
             excludedAddons = excludedAddons or {};
             t_insert(excludedAddons, addonName);
         end
@@ -827,13 +849,13 @@ end
 
 --- @param addonName string
 --- @param excluded boolean
-function NAP:SetAddonExcluded(addonName, excluded)
-    self.db.excludedAddons[addonName] = excluded or nil;
-    if self.ProfilerFrame:IsShown() then
-        self.ProfilerFrame:DoUpdate(true);
+function Data:SetAddonExcluded(addonName, excluded)
+    NAP.db.excludedAddons[addonName] = excluded or nil;
+    if NAP.ProfilerFrame:IsShown() then
+        NAP.ProfilerFrame:DoUpdate(true);
     end
-    self.PinContainer.elapsed = math.huge;
-    self:InvalidateGraph();
+    NAP.PinContainer.elapsed = math.huge;
+    NAP:InvalidateGraph();
 end
 
 --- @param addons table<string, any> # list of addons to get data for
@@ -844,8 +866,8 @@ end
 --- @return table<NAP_Bucket, number>? bucketsWithinHistory
 --- @return table|nil overallSnapshotOverrides
 --- @return number applicationTotalMs
-function NAP:CollectData(addons, addonFilter, skipExcluded)
-    local now = self.frozenAt or GetTime();
+function Data:CollectData(addons, addonFilter, skipExcluded)
+    local now = NAP.frozenAt or GetTime();
 
     local historyType, historyIndex = self:GetActiveHistoryRange();
     local timestampOffset = 0;
@@ -857,7 +879,7 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
     local withinHistory;
     if HISTORY_TYPE_TIME_RANGE == historyType then
         withinHistory = {};
-        for _, bucket in ipairs(self.snapshots.buckets) do
+        for _, bucket in ipairs(NAP.snapshots.buckets) do
             if bucket.tickMap and bucket.tickMap[bucket.curTickIndex] and bucket.tickMap[bucket.curTickIndex] > minTimestamp then
                 for tickIndex, timestamp in pairs(bucket.tickMap) do
                     if timestamp > minTimestamp then
@@ -870,11 +892,11 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
     end
     local snapshotContainer;
     if HISTORY_TYPE_COMBAT == historyType then
-        snapshotContainer = self.combatSnapshots;
+        snapshotContainer = NAP.combatSnapshots;
     elseif HISTORY_TYPE_ENCOUNTER == historyType then
-        snapshotContainer = self.encounterSnapshots;
+        snapshotContainer = NAP.encounterSnapshots;
     elseif HISTORY_TYPE_CHALLENGE_MODE == historyType then
-        snapshotContainer = self.challengeModeSnapshots;
+        snapshotContainer = NAP.challengeModeSnapshots;
     end
     local snapshot = nil;
     local displayNothing = false;
@@ -899,7 +921,7 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
             endMetrics = {},
         };
     else
-        local passiveMode = self.db.mode == MODE_PASSIVE;
+        local passiveMode = NAP.db.mode == MODE_PASSIVE;
         local excludedAddons = self:GetExcludedLoadedAddons();
 
         if snapshot then
@@ -915,29 +937,29 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
                 startMetrics = snapshot.startMetrics[addonName] or {},
                 endMetrics = snapshot.endMetrics[addonName] or {},
             };
-            for excludedName in pairs(self.db.excludedAddons) do
+            for excludedName in pairs(NAP.db.excludedAddons) do
                 overallSnapshotOverrides.encounterAvg = overallSnapshotOverrides.encounterAvg - (snapshot.bossAvg[excludedName] or 0);
                 overallSnapshotOverrides.recentMs = overallSnapshotOverrides.recentMs - (snapshot.recentAvg[excludedName] or 0);
                 overallSnapshotOverrides.totalMs = overallSnapshotOverrides.totalMs - (snapshot.total[excludedName] or 0);
             end
         else
             local addonName = TOTAL_ADDON_METRICS_KEY
-            applicationTotalMs = (now - self.resetTime) * 1000;
+            applicationTotalMs = (now - NAP.resetTime) * 1000;
             overallSnapshotOverrides = {
                 encounterAvg = self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_EncounterAverageTime),
                 recentMs = self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_RecentAverageTime),
-                peakTime = passiveMode and self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_PeakTime) or self.peakMs[addonName],
-                totalMs = self.totalMs[addonName],
-                numberOfTicks = self.tickNumber - self.loadedAtTick[addonName],
+                peakTime = passiveMode and self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_PeakTime) or NAP.peakMs[addonName],
+                totalMs = NAP.totalMs[addonName],
+                numberOfTicks = NAP.tickNumber - NAP.loadedAtTick[addonName],
                 applicationTotalMs = applicationTotalMs,
-                startMetrics = self.resetBaselineMetrics[addonName],
-                endMetrics = (self.frozenMetrics and self.frozenMetrics[addonName]) or self:GetCurrentMsSpikeMetricsForAddon(addonName),
+                startMetrics = NAP.resetBaselineMetrics[addonName],
+                endMetrics = (NAP.frozenMetrics and NAP.frozenMetrics[addonName]) or self:GetCurrentMsSpikeMetricsForAddon(addonName),
             };
             if excludedAddons then
                 for _, excludedName in ipairs(excludedAddons) do
                     overallSnapshotOverrides.encounterAvg = overallSnapshotOverrides.encounterAvg - self:GetLiveMetric(excludedName, Enum_AddOnProfilerMetric_EncounterAverageTime);
                     overallSnapshotOverrides.recentMs = overallSnapshotOverrides.recentMs - self:GetLiveMetric(excludedName, Enum_AddOnProfilerMetric_RecentAverageTime);
-                    overallSnapshotOverrides.totalMs = overallSnapshotOverrides.totalMs - (self.totalMs[excludedName] or 0);
+                    overallSnapshotOverrides.totalMs = overallSnapshotOverrides.totalMs - (NAP.totalMs[excludedName] or 0);
                 end
             end
         end
@@ -948,9 +970,9 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
         local overallStats = self:GetElementDataForAddon(TOTAL_ADDON_METRICS_KEY, nil, withinHistory, nil, overallSnapshotOverrides);
         applicationTotalMs = overallStats.applicationTotalMs;
 
-        local excludedLookup = skipExcluded and self.db.excludedAddons or {};
+        local excludedLookup = skipExcluded and NAP.db.excludedAddons or {};
         for addonName in pairs(addons) do
-            local info = self.addons[addonName];
+            local info = NAP.addons[addonName];
             if
                 not excludedLookup[addonName]
                 and (not addonFilter or info.title:lower():match(addonFilter) or addonName:lower():match(addonFilter))
@@ -971,12 +993,12 @@ function NAP:CollectData(addons, addonFilter, skipExcluded)
                     snapshotOverrides = {
                         encounterAvg = self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_EncounterAverageTime),
                         recentMs = self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_RecentAverageTime),
-                        peakTime = passiveMode and self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_PeakTime) or self.peakMs[addonName],
-                        totalMs = self.totalMs[addonName],
-                        numberOfTicks = self.tickNumber - self.loadedAtTick[addonName],
+                        peakTime = passiveMode and self:GetLiveMetric(addonName, Enum_AddOnProfilerMetric_PeakTime) or NAP.peakMs[addonName],
+                        totalMs = NAP.totalMs[addonName],
+                        numberOfTicks = NAP.tickNumber - NAP.loadedAtTick[addonName],
                         applicationTotalMs = applicationTotalMs,
-                        startMetrics = self.resetBaselineMetrics[addonName],
-                        endMetrics = (self.frozenMetrics and self.frozenMetrics[addonName]) or self:GetCurrentMsSpikeMetricsForAddon(addonName),
+                        startMetrics = NAP.resetBaselineMetrics[addonName],
+                        endMetrics = (NAP.frozenMetrics and NAP.frozenMetrics[addonName]) or self:GetCurrentMsSpikeMetricsForAddon(addonName),
                     };
                 end
                 t_insert(filteredData, self:GetElementDataForAddon(addonName, info, withinHistory, overallStats, snapshotOverrides));
@@ -993,7 +1015,7 @@ end
 --- @param overallStats NAP_ElementData?
 --- @param snapshotOverrides { encounterAvg: number, recentMs: number, peakTime: number, totalMs: number, numberOfTicks: number, applicationTotalMs: number, startMetrics: table<string, number>, endMetrics: table<string, number> }
 --- @return NAP_ElementData
-function NAP:GetElementDataForAddon(addonName, info, bucketsWithinHistory, overallStats, snapshotOverrides)
+function Data:GetElementDataForAddon(addonName, info, bucketsWithinHistory, overallStats, snapshotOverrides)
     --- @type NAP_ElementData
     local data = {
         addonName = addonName,
@@ -1119,24 +1141,10 @@ end
 -- GRAPH DATA --
 ----------------
 
-local MAX_POINTS = 300;
-local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
-local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
-local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
-local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
-local REAL_TOTAL_KEY = '\00realtotal\00'; -- the total including the excluded addons, so it can be recomputed for other exclusions
-local SELECTION_TOTAL_KEY = '\00selection\00'; -- the shown addons added up frame by frame, for exact peaks
---- @type table<string, true> # the graph bins' keys that aren't an addon
-local NON_ADDON_KEYS = { [TOTAL_ADDON_METRICS_KEY] = true, [REAL_TOTAL_KEY] = true, [SELECTION_TOTAL_KEY] = true };
-NAP.GRAPH_SELECTION_TOTAL_KEY = SELECTION_TOTAL_KEY;
-NAP.GRAPH_FPS_KEY = '\00fps\00';
-NAP.GRAPH_FRAME_TIME_KEY = '\00frametime\00'; -- the framerate on the CPU time graphs, as ms per frame or as plain FPS
-local NO_ADDONS = {};
-
 --- @param bins NAP_GraphBins
 --- @param addonName string
 --- @return table<number, number>, table<number, number>
-local function getAddonBins(bins, addonName)
+function Data:GetAddonBins(bins, addonName)
     local sums, peaks = bins.sum[addonName], bins.peak[addonName];
     if not sums then
         sums, peaks = {}, {};
@@ -1157,7 +1165,7 @@ end
 --- @param skipFrameCount boolean? # the frames of this range were already counted
 --- @return number? firstTick # nil if every frame was skipped
 --- @return number? lastTick
-local function addFramesToBins(bins, bucket, fromIndex, toIndex, tickBins, skipFrameCount)
+function Data:AddFramesToBins(bins, bucket, fromIndex, toIndex, tickBins, skipFrameCount)
     local tickMap = bucket.tickMap;
     local binSeconds = bins.binSeconds;
     local origin = bins.origin;
@@ -1203,27 +1211,33 @@ end
 --- @param onlyAddons nil|table<string, boolean> # nil adds every addon
 --- @param excludedAddons string[]? # subtracted from the total, frame by frame
 --- @return NAP_TickSeries
-local function getTickSeries(bins, bucket, onlyAddons, excludedAddons)
+function Data:GetTickSeries(bins, bucket, onlyAddons, excludedAddons)
     --- @type NAP_TickSeries
     local series = { lastTicks = {}, sums = {}, peaks = {} };
+    local allLastTicks, allSums, allPeaks = series.lastTicks, series.sums, series.peaks;
+    local binSums, binPeaks = bins.sum, bins.peak;
+    local count = 0;
     for addonName, lastTicks in pairs(bucket.lastTick) do
         if TOTAL_ADDON_METRICS_KEY ~= addonName and (not onlyAddons or onlyAddons[addonName]) then
-            local sums, peaks = getAddonBins(bins, addonName);
-            t_insert(series.lastTicks, lastTicks);
-            t_insert(series.sums, sums);
-            t_insert(series.peaks, peaks);
+            local sums, peaks = binSums[addonName], binPeaks[addonName];
+            if not sums then
+                sums, peaks = {}, {};
+                binSums[addonName], binPeaks[addonName] = sums, peaks;
+            end
+            count = count + 1;
+            allLastTicks[count], allSums[count], allPeaks[count] = lastTicks, sums, peaks;
         end
     end
     local totalLastTicks = bucket.lastTick[TOTAL_ADDON_METRICS_KEY];
     if totalLastTicks and (not onlyAddons or onlyAddons[TOTAL_ADDON_METRICS_KEY]) then
         series.total = totalLastTicks;
-        series.totalSums, series.totalPeaks = getAddonBins(bins, TOTAL_ADDON_METRICS_KEY);
+        series.totalSums, series.totalPeaks = self:GetAddonBins(bins, TOTAL_ADDON_METRICS_KEY);
         if excludedAddons then
             series.excluded = {};
             for _, excludedName in ipairs(excludedAddons) do
                 t_insert(series.excluded, bucket.lastTick[excludedName]);
             end
-            series.realSums, series.realPeaks = getAddonBins(bins, REAL_TOTAL_KEY);
+            series.realSums, series.realPeaks = self:GetAddonBins(bins, REAL_TOTAL_KEY);
         end
     end
     local selection = bins.selection;
@@ -1232,7 +1246,7 @@ local function getTickSeries(bins, bucket, onlyAddons, excludedAddons)
         for _, addonName in ipairs(selection) do
             t_insert(series.selection, bucket.lastTick[addonName]);
         end
-        series.selectionSums, series.selectionPeaks = getAddonBins(bins, SELECTION_TOTAL_KEY);
+        series.selectionSums, series.selectionPeaks = self:GetAddonBins(bins, SELECTION_TOTAL_KEY);
     end
 
     return series;
@@ -1243,23 +1257,30 @@ end
 --- @param tickBins table<number, number> # [tickIndex] = bin; frames without one are skipped
 --- @param firstTick number
 --- @param lastTick number
-local function addAddonTicksToBins(series, tickBins, firstTick, lastTick)
+function Data:AddAddonTicksToBins(series, tickBins, firstTick, lastTick)
     local allLastTicks, allSums, allPeaks = series.lastTicks, series.sums, series.peaks;
-    local addonCount = #allLastTicks;
-    local total, excluded, selection = series.total, series.excluded, series.selection;
-    for tickIndex = firstTick, lastTick do
-        local bin = tickBins[tickIndex];
-        if bin then
-            for index = 1, addonCount do
-                local tickMs = allLastTicks[index][tickIndex];
-                if tickMs and tickMs > 0 then
-                    local sums, peaks = allSums[index], allPeaks[index];
+    -- addon by addon, so each addon's tables are looked up once, rather than once per frame
+    for index = 1, #allLastTicks do
+        local lastTicks, sums, peaks = allLastTicks[index], allSums[index], allPeaks[index];
+        for tickIndex = firstTick, lastTick do
+            local tickMs = lastTicks[tickIndex];
+            if tickMs and tickMs > 0 then
+                local bin = tickBins[tickIndex];
+                if bin then
                     sums[bin] = (sums[bin] or 0) + tickMs;
                     if tickMs > (peaks[bin] or 0) then
                         peaks[bin] = tickMs;
                     end
                 end
             end
+        end
+    end
+
+    local total, excluded, selection = series.total, series.excluded, series.selection;
+    if not total and not selection then return; end
+    for tickIndex = firstTick, lastTick do
+        local bin = tickBins[tickIndex];
+        if bin then
             local totalMs = total and total[tickIndex];
             if totalMs then
                 if excluded then
@@ -1309,10 +1330,10 @@ local binOfTick = {}; -- scratch table for frames that are added right away, reu
 --- @param onlyAddons nil|table<string, boolean> # nil processes every addon
 --- @param excludedAddons string[]? # subtracted from the total, frame by frame
 --- @param skipFrameCount boolean? # the frames of this range were already counted
-local function addTicksToBins(bins, bucket, fromIndex, toIndex, onlyAddons, excludedAddons, skipFrameCount)
-    local firstTick, lastTick = addFramesToBins(bins, bucket, fromIndex, toIndex, binOfTick, skipFrameCount);
+function Data:AddTicksToBins(bins, bucket, fromIndex, toIndex, onlyAddons, excludedAddons, skipFrameCount)
+    local firstTick, lastTick = self:AddFramesToBins(bins, bucket, fromIndex, toIndex, binOfTick, skipFrameCount);
     if not firstTick then return; end
-    addAddonTicksToBins(getTickSeries(bins, bucket, onlyAddons, excludedAddons), binOfTick, firstTick, lastTick);
+    self:AddAddonTicksToBins(self:GetTickSeries(bins, bucket, onlyAddons, excludedAddons), binOfTick, firstTick, lastTick);
 end
 
 --- @param bins NAP_GraphBins
@@ -1321,7 +1342,7 @@ end
 --- @param excludedAddons string[]? # subtracted from the total, frame by frame
 --- @param skipFrameCount boolean? # the frames were already counted
 --- @return fun(stopAt: number): boolean step # true once every frame is added
-local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, skipFrameCount)
+function Data:NewAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, skipFrameCount)
     local rangeIndex, binSeconds = 1, nil;
 
     return function(stopAt)
@@ -1329,7 +1350,7 @@ local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, ski
             binSeconds = bins.binSeconds;
             for _, tickRange in ipairs(tickRanges) do
                 tickRange.tickBins = {};
-                tickRange.firstTick, tickRange.lastTick = addFramesToBins(
+                tickRange.firstTick, tickRange.lastTick = self:AddFramesToBins(
                     bins, tickRange.bucket, tickRange.fromIndex, tickRange.toIndex, tickRange.tickBins, skipFrameCount
                 );
             end
@@ -1350,8 +1371,8 @@ local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, ski
             local tickRange = tickRanges[rangeIndex];
             if not tickRange then return true; end
             if tickRange.firstTick then
-                local series = getTickSeries(bins, tickRange.bucket, onlyAddons, excludedAddons);
-                addAddonTicksToBins(series, tickRange.tickBins, tickRange.firstTick, tickRange.lastTick);
+                local series = self:GetTickSeries(bins, tickRange.bucket, onlyAddons, excludedAddons);
+                self:AddAddonTicksToBins(series, tickRange.tickBins, tickRange.firstTick, tickRange.lastTick);
             end
             tickRange.tickBins = nil;
             rangeIndex = rangeIndex + 1;
@@ -1364,7 +1385,7 @@ end
 --- @param bucket NAP_Bucket
 --- @param minTimestamp number
 --- @return number index # the first tick at or after minTimestamp; curTickIndex + 1 if there is none
-local function findFirstTick(bucket, minTimestamp)
+function Data:FindFirstTick(bucket, minTimestamp)
     local tickMap = bucket.tickMap;
     local low, high = 1, bucket.curTickIndex + 1;
     while low < high do
@@ -1389,7 +1410,7 @@ NAP.snapshotGraphs = setmetatable({}, { __mode = 'k' });
 --- @param startTime number
 --- @param binSeconds number
 --- @return NAP_GraphBins
-local function newSnapshotBins(startTime, binSeconds)
+function Data:NewSnapshotBins(startTime, binSeconds)
     return {
         binSeconds = binSeconds,
         origin = startTime,
@@ -1410,7 +1431,7 @@ end
 --- @param factor number
 --- @param keepMax boolean # false adds up the merged values
 --- @return table<number, number>
-local function mergeBins(values, factor, keepMax)
+function Data:MergeBins(values, factor, keepMax)
     local merged = {};
     for bin, value in pairs(values) do
         local mergedBin = math_floor(bin / factor);
@@ -1430,7 +1451,7 @@ end
 --- Doubles the bin size until untilTimestamp fits in MAX_POINTS bins, merging the bins collected so far
 --- @param bins NAP_GraphBins
 --- @param untilTimestamp number
-local function fitSnapshotBins(bins, untilTimestamp)
+function Data:FitSnapshotBins(bins, untilTimestamp)
     local factor = 1;
     while (untilTimestamp - bins.origin) / (bins.binSeconds * factor) > MAX_POINTS do
         factor = factor * 2;
@@ -1438,21 +1459,21 @@ local function fitSnapshotBins(bins, untilTimestamp)
     if factor == 1 then return; end
 
     bins.binSeconds = bins.binSeconds * factor;
-    bins.frames = mergeBins(bins.frames, factor, false);
-    bins.frameTime = mergeBins(bins.frameTime, factor, false);
-    bins.intervals = mergeBins(bins.intervals, factor, false);
-    bins.maxInterval = mergeBins(bins.maxInterval, factor, true);
+    bins.frames = self:MergeBins(bins.frames, factor, false);
+    bins.frameTime = self:MergeBins(bins.frameTime, factor, false);
+    bins.intervals = self:MergeBins(bins.intervals, factor, false);
+    bins.maxInterval = self:MergeBins(bins.maxInterval, factor, true);
     for addonName, sums in pairs(bins.sum) do
-        bins.sum[addonName] = mergeBins(sums, factor, false);
-        bins.peak[addonName] = mergeBins(bins.peak[addonName], factor, true);
+        bins.sum[addonName] = self:MergeBins(sums, factor, false);
+        bins.peak[addonName] = self:MergeBins(bins.peak[addonName], factor, true);
     end
 end
 
 --- Keystone dungeons outlast the frame history, so open snapshots collect the frames that are about to be discarded
 --- @param lastBucketIndex number # buckets 1 through lastBucketIndex are about to be discarded
-function NAP:AddBucketsToOpenSnapshotGraphs(lastBucketIndex)
-    local buckets = self.snapshots.buckets;
-    for _, collection in ipairs({ self.combatSnapshots, self.encounterSnapshots, self.challengeModeSnapshots }) do
+function Data:AddBucketsToOpenSnapshotGraphs(lastBucketIndex)
+    local buckets = NAP.snapshots.buckets;
+    for _, collection in ipairs({ NAP.combatSnapshots, NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         local latest = collection[#collection];
         local snapshot = latest and latest.snapshot;
         if snapshot and not snapshot.isComplete then
@@ -1468,14 +1489,14 @@ function NAP:AddBucketsToOpenSnapshotGraphs(lastBucketIndex)
             local lastRange = tickRanges[#tickRanges];
             if lastRange then
                 -- set up now, so a graph built before the frames are added uses these bins
-                local bins = self.snapshotGraphs[snapshot];
+                local bins = NAP.snapshotGraphs[snapshot];
                 if not bins then
-                    bins = newSnapshotBins(snapshot.startTime, MIN_BIN_SECONDS);
-                    self.snapshotGraphs[snapshot] = bins;
+                    bins = self:NewSnapshotBins(snapshot.startTime, MIN_BIN_SECONDS);
+                    NAP.snapshotGraphs[snapshot] = bins;
                 end
-                fitSnapshotBins(bins, lastRange.bucket.tickMap[lastRange.toIndex]);
+                self:FitSnapshotBins(bins, lastRange.bucket.tickMap[lastRange.toIndex]);
                 -- queued work is done in order, so the frames of a graph built later are added after these
-                local addTicks = newAddTicksStep(bins, tickRanges, nil, self:GetExcludedLoadedAddons());
+                local addTicks = self:NewAddTicksStep(bins, tickRanges, nil, self:GetExcludedLoadedAddons());
                 DelayedQueue:Add(DelayedQueue.Priority.Data, snapshot, true, 'PurgedFrames', addTicks);
             end
         end
@@ -1484,16 +1505,16 @@ end
 
 --- Bins the frames of a just-closed snapshot, spread over frames to avoid a hitch. Frames that were discarded while it was open are already in its bins.
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
-function NAP:BuildSnapshotGraph(snapshot)
+function Data:BuildSnapshotGraph(snapshot)
     if not snapshot.isComplete then return; end
     local duration = snapshot.endTime - snapshot.startTime;
     if duration <= 0 then return; end
-    local bins = self.snapshotGraphs[snapshot];
-    if not bins and self.db.mode ~= MODE_ACTIVE then return; end
+    local bins = NAP.snapshotGraphs[snapshot];
+    if not bins and NAP.db.mode ~= MODE_ACTIVE then return; end
 
     --- @type NAP_TickRange[]
     local tickRanges = {};
-    for _, bucket in ipairs(self.snapshots.buckets) do
+    for _, bucket in ipairs(NAP.snapshots.buckets) do
         local fromIndex, toIndex = self:FindTickRange(bucket, snapshot.startTime, snapshot.endTime);
         if fromIndex then
             t_insert(tickRanges, { bucket = bucket, fromIndex = fromIndex, toIndex = toIndex });
@@ -1502,10 +1523,10 @@ function NAP:BuildSnapshotGraph(snapshot)
     if not bins and not tickRanges[1] then return; end
 
     if bins then
-        fitSnapshotBins(bins, snapshot.endTime);
+        self:FitSnapshotBins(bins, snapshot.endTime);
     else
-        bins = newSnapshotBins(snapshot.startTime, math_max(MIN_BIN_SECONDS, duration / MAX_POINTS));
-        self.snapshotGraphs[snapshot] = bins;
+        bins = self:NewSnapshotBins(snapshot.startTime, math_max(MIN_BIN_SECONDS, duration / MAX_POINTS));
+        NAP.snapshotGraphs[snapshot] = bins;
     end
     -- ticks recorded later in the closing frame share its timestamp; leave them out, so a Selection Total added up later sees the same frames
     local lastRange = tickRanges[#tickRanges];
@@ -1525,7 +1546,7 @@ function NAP:BuildSnapshotGraph(snapshot)
         bins.excludedAddons[addonName] = true;
     end
 
-    local addTicks = newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons);
+    local addTicks = self:NewAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons);
     DelayedQueue:Add(DelayedQueue.Priority.Data, snapshot, true, 'BuildGraph', function(stopAt)
         if not addTicks(stopAt) then return false; end
 
@@ -1533,22 +1554,18 @@ function NAP:BuildSnapshotGraph(snapshot)
         bins.titles = {};
         for name in pairs(bins.sum) do
             if TOTAL_ADDON_METRICS_KEY ~= name and REAL_TOTAL_KEY ~= name then
-                bins.titles[name] = self:GetAddonTitle(name);
+                bins.titles[name] = NAP:GetAddonTitle(name);
             end
         end
         bins.isPending = false;
         self:SaveSnapshotGraphs(); -- before the graph window, so an error there can't stop it
-        if self.GraphFrame then
-            self.GraphFrame:OnSnapshotGraphReady(snapshot);
-        end
+        NAP.GraphFrame:OnSnapshotGraphReady(snapshot);
 
         return true;
     end, function()
         if not bins.isPending then return; end -- the error came after it was finished
-        self.snapshotGraphs[snapshot] = nil; -- left without a graph, rather than one that's never ready
-        if self.GraphFrame then
-            self.GraphFrame:OnSnapshotGraphReady(snapshot);
-        end
+        NAP.snapshotGraphs[snapshot] = nil; -- left without a graph, rather than one that's never ready
+        NAP.GraphFrame:OnSnapshotGraphReady(snapshot);
     end);
 end
 
@@ -1556,14 +1573,11 @@ end
 -- SAVED SNAPSHOT GRAPHS --
 ---------------------------
 
-local US_PER_MS = 1000;
-local US_PER_SECOND = 1000000;
-
 --- @param values table<number, number>? # bin -> value
 --- @param numBins number
 --- @param scale number # turns the values into whole numbers
 --- @return number[] # index 1 is bin 0; 0 for bins without a value
-local function toSavedValues(values, numBins, scale)
+function Data:ToSavedValues(values, numBins, scale)
     local saved = {};
     for index = 1, numBins do
         local value = values and values[index - 1];
@@ -1576,7 +1590,7 @@ end
 --- @param saved any # number[] from toSavedValues
 --- @param scale number
 --- @return table<number, number> # bin -> value
-local function fromSavedValues(saved, scale)
+function Data:FromSavedValues(saved, scale)
     local values = {};
     if type(saved) ~= 'table' then return values; end
     for index, value in ipairs(saved) do
@@ -1591,7 +1605,7 @@ end
 --- Encodes a finished snapshot graph into snapshot.graph, for the saved variables; spread over frames
 --- @param snapshot NAP_Snapshot
 --- @param bins NAP_GraphBins # finished snapshot bins
-function NAP:EncodeSnapshotGraph(snapshot, bins)
+function Data:EncodeSnapshotGraph(snapshot, bins)
     local numBins = bins.lastBin + 1;
     -- listed now, as a new Selection Total can be added to bins.sum meanwhile; it's saved with its addons, at the end
     local addonNames = {};
@@ -1624,7 +1638,7 @@ function NAP:EncodeSnapshotGraph(snapshot, bins)
                 local selection;
                 local selectionAddons, selectionPeaks = bins.selection, bins.peak[SELECTION_TOTAL_KEY];
                 if selectionAddons and selectionPeaks and not bins.selectionPending then
-                    selection = { addons = selectionAddons, peak = toSavedValues(selectionPeaks, numBins, US_PER_MS) };
+                    selection = { addons = selectionAddons, peak = self:ToSavedValues(selectionPeaks, numBins, US_PER_MS) };
                 end
                 --- @type NAP_SavedSnapshotGraph
                 local saved = {
@@ -1633,10 +1647,10 @@ function NAP:EncodeSnapshotGraph(snapshot, bins)
                     numBins = numBins,
                     excludedAddons = excludedAddons,
                     titles = bins.titles or {},
-                    frames = toSavedValues(bins.frames, numBins, 1),
-                    frameTime = toSavedValues(bins.frameTime, numBins, US_PER_SECOND),
-                    intervals = toSavedValues(bins.intervals, numBins, 1),
-                    maxInterval = toSavedValues(bins.maxInterval, numBins, US_PER_SECOND),
+                    frames = self:ToSavedValues(bins.frames, numBins, 1),
+                    frameTime = self:ToSavedValues(bins.frameTime, numBins, US_PER_SECOND),
+                    intervals = self:ToSavedValues(bins.intervals, numBins, 1),
+                    maxInterval = self:ToSavedValues(bins.maxInterval, numBins, US_PER_SECOND),
                     addons = addons,
                     selection = selection,
                 };
@@ -1645,8 +1659,8 @@ function NAP:EncodeSnapshotGraph(snapshot, bins)
 
                 return false; -- compressed on the next frame, each takes a few ms
             end
-            local sums = toSavedValues(bins.sum[addonName], numBins, US_PER_MS);
-            local peaks = toSavedValues(bins.peak[addonName], numBins, US_PER_MS);
+            local sums = self:ToSavedValues(bins.sum[addonName], numBins, US_PER_MS);
+            local peaks = self:ToSavedValues(bins.peak[addonName], numBins, US_PER_MS);
             -- idle addons get a series too, while a keystone is open
             if math_max(unpack(sums)) > 0 or math_max(unpack(peaks)) > 0 then
                 addons[addonName] = { sum = sums, peak = peaks };
@@ -1661,7 +1675,7 @@ end
 
 --- @param snapshot NAP_Snapshot
 --- @return NAP_GraphBins? # nil if the saved graph can't be read
-local function deserializeSnapshotGraph(snapshot)
+function Data:DeserializeSnapshotGraph(snapshot)
     local ok, serialized = pcall(C_EncodingUtil.DecompressString, snapshot.graph, Enum.CompressionMethod.Deflate);
     if not ok or type(serialized) ~= 'string' then return nil; end
     local saved;
@@ -1673,7 +1687,7 @@ local function deserializeSnapshotGraph(snapshot)
     end
     --- @cast saved NAP_SavedSnapshotGraph
 
-    local bins = newSnapshotBins(snapshot.startTime, saved.binSeconds);
+    local bins = self:NewSnapshotBins(snapshot.startTime, saved.binSeconds);
     bins.maxTimestamp = snapshot.endTime;
     bins.lastBin = saved.numBins - 1;
     bins.excludedAddons = {};
@@ -1683,21 +1697,21 @@ local function deserializeSnapshotGraph(snapshot)
         end
     end
     bins.titles = type(saved.titles) == 'table' and saved.titles or {};
-    bins.frames = fromSavedValues(saved.frames, 1);
-    bins.frameTime = fromSavedValues(saved.frameTime, US_PER_SECOND);
-    bins.intervals = fromSavedValues(saved.intervals, 1);
-    bins.maxInterval = fromSavedValues(saved.maxInterval, US_PER_SECOND);
+    bins.frames = self:FromSavedValues(saved.frames, 1);
+    bins.frameTime = self:FromSavedValues(saved.frameTime, US_PER_SECOND);
+    bins.intervals = self:FromSavedValues(saved.intervals, 1);
+    bins.maxInterval = self:FromSavedValues(saved.maxInterval, US_PER_SECOND);
     for addonName, series in pairs(saved.addons) do
         if type(series) == 'table' then
-            bins.sum[addonName] = fromSavedValues(series.sum, US_PER_MS);
-            bins.peak[addonName] = fromSavedValues(series.peak, US_PER_MS);
+            bins.sum[addonName] = self:FromSavedValues(series.sum, US_PER_MS);
+            bins.peak[addonName] = self:FromSavedValues(series.peak, US_PER_MS);
         end
     end
     local selection = saved.selection;
     if type(selection) == 'table' and type(selection.addons) == 'table' then
         bins.selection = selection.addons;
-        bins.selectionKey = NAP:GetGraphSelectionKey(selection.addons);
-        bins.peak[SELECTION_TOTAL_KEY] = fromSavedValues(selection.peak, US_PER_MS); -- its sums are added up from the addons
+        bins.selectionKey = self:GetGraphSelectionKey(selection.addons);
+        bins.peak[SELECTION_TOTAL_KEY] = self:FromSavedValues(selection.peak, US_PER_MS); -- its sums are added up from the addons
     end
     bins.savedSelectionKey = bins.selectionKey;
     -- the frames in memory are from this session, and timestamps restart after a reboot; only the saved Selection Total is used
@@ -1710,8 +1724,8 @@ end
 --- Whether the snapshot has a finished graph; doesn't read a saved one yet
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
 --- @return boolean
-function NAP:HasSnapshotGraph(snapshot)
-    local bins = self.snapshotGraphs[snapshot];
+function Data:HasSnapshotGraph(snapshot)
+    local bins = NAP.snapshotGraphs[snapshot];
     if bins then return not bins.isPending; end
 
     return snapshot.graph ~= nil;
@@ -1720,15 +1734,15 @@ end
 --- The graph of a snapshot: built this session, or read from the saved variables
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot|nil
 --- @return NAP_GraphBins? # nil if there is none; check isPending before showing it
-function NAP:GetSnapshotGraph(snapshot)
+function Data:GetSnapshotGraph(snapshot)
     if not snapshot then return nil; end
-    local bins = self.snapshotGraphs[snapshot];
+    local bins = NAP.snapshotGraphs[snapshot];
     if bins or not snapshot.graph then return bins; end
     --- @cast snapshot NAP_Snapshot
 
-    bins = deserializeSnapshotGraph(snapshot);
+    bins = self:DeserializeSnapshotGraph(snapshot);
     if bins then
-        self.snapshotGraphs[snapshot] = bins;
+        NAP.snapshotGraphs[snapshot] = bins;
     else
         -- unreadable, don't try again
         snapshot.graph = nil;
@@ -1739,15 +1753,15 @@ end
 
 --- Starts encoding the finished graphs of the persisted snapshots that aren't saved yet, or whose saved Selection Total is out of date.
 --- Called once a graph or a Selection Total is finished, so little is left for logout.
-function NAP:SaveSnapshotGraphs()
-    if not self.db.persistGraphData then return; end
+function Data:SaveSnapshotGraphs()
+    if not NAP.db.persistGraphData then return; end
     local collections = {};
-    if self.db.persistEncounterSnapshots then t_insert(collections, self.encounterSnapshots); end
-    if self.db.persistChallengeModeSnapshots then t_insert(collections, self.challengeModeSnapshots); end
+    if NAP.db.persistEncounterSnapshots then t_insert(collections, NAP.encounterSnapshots); end
+    if NAP.db.persistChallengeModeSnapshots then t_insert(collections, NAP.challengeModeSnapshots); end
     for _, collection in ipairs(collections) do
         for _, entry in ipairs(collection) do
             local snapshot = entry.snapshot;
-            local bins = self.snapshotGraphs[snapshot];
+            local bins = NAP.snapshotGraphs[snapshot];
             -- a Selection Total that is still being added up is saved once it's done; until then, the saved one stays
             if snapshot.isComplete and bins and not bins.isPending and not (bins.encodeStep and DelayedQueue:IsPending(bins.encodeStep))
                 and (not snapshot.graph or not bins.selectionPending and bins.savedSelectionKey ~= bins.selectionKey)
@@ -1759,9 +1773,9 @@ function NAP:SaveSnapshotGraphs()
     end
 end
 
-function NAP:PLAYER_LOGOUT()
+function Data:PLAYER_LOGOUT()
     -- the saved variables are written right after this; a fight still going on is dropped rather than finished
-    for _, collection in ipairs({ self.encounterSnapshots, self.challengeModeSnapshots }) do
+    for _, collection in ipairs({ NAP.encounterSnapshots, NAP.challengeModeSnapshots }) do
         for index = #collection, 1, -1 do
             if not collection[index].snapshot.isComplete then
                 t_remove(collection, index);
@@ -1771,8 +1785,8 @@ function NAP:PLAYER_LOGOUT()
     DelayedQueue:Finish(true);
     self:SaveSnapshotGraphs(); -- graphs that weren't encoded, e.g. persisted after the fight
     DelayedQueue:Finish(true);
-    if not self.db.persistGraphData then -- also the ones saved before it was turned off, of every character
-        for _, persisted in pairs({ self.db.persistedEncounterSnapshots, self.db.persistedChallengeModeSnapshots }) do
+    if not NAP.db.persistGraphData then -- also the ones saved before it was turned off, of every character
+        for _, persisted in pairs({ NAP.db.persistedEncounterSnapshots, NAP.db.persistedChallengeModeSnapshots }) do
             for _, collection in pairs(persisted) do
                 for _, entry in pairs(collection) do
                     entry.snapshot.graph = nil;
@@ -1788,7 +1802,7 @@ end
 --- @param bucketPosition number # the position of live.bucket
 --- @param tickBudget number
 --- @return number tickBudget # what's left; live.selectionBucket is nil once it caught up
-local function addLiveSelection(live, buckets, bucketPosition, tickBudget)
+function Data:AddLiveSelection(live, buckets, bucketPosition, tickBudget)
     local selectionPosition;
     for position = 1, bucketPosition do
         if buckets[position] == live.selectionBucket then
@@ -1804,10 +1818,10 @@ local function addLiveSelection(live, buckets, bucketPosition, tickBudget)
     for position = selectionPosition, bucketPosition do
         local bucket = buckets[position];
         local lastIndex = bucket == live.bucket and live.tickIndex or bucket.curTickIndex;
-        local fromIndex = (bucket == live.selectionBucket and live.selectionTickIndex > 0) and live.selectionTickIndex + 1 or findFirstTick(bucket, minTimestamp);
+        local fromIndex = (bucket == live.selectionBucket and live.selectionTickIndex > 0) and live.selectionTickIndex + 1 or self:FindFirstTick(bucket, minTimestamp);
         local toIndex = math_min(lastIndex, fromIndex + tickBudget - 1);
         if toIndex >= fromIndex then
-            addTicksToBins(live, bucket, fromIndex, toIndex, NO_ADDONS, nil, true);
+            self:AddTicksToBins(live, bucket, fromIndex, toIndex, NO_ADDONS, nil, true);
             tickBudget = tickBudget - (toIndex - fromIndex + 1);
         end
         live.selectionBucket, live.selectionTickIndex = bucket, math_max(toIndex, 0);
@@ -1828,7 +1842,7 @@ end
 --- @param selection string[]? # addons to add up frame by frame for the Selection Total; nil skips it
 --- @return NAP_GraphBins live
 --- @return boolean isComplete # false while a rebuild is still catching up
-function NAP:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
+function Data:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
     local excludedAddons = self:GetExcludedLoadedAddons();
     local selectionKey = selection and self:GetGraphSelectionKey(selection) or nil;
     local bucketPosition;
@@ -1874,7 +1888,7 @@ function NAP:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
     local isComplete = true;
     local tickBudget = MAX_TICKS_PER_UPDATE;
     if live.selectionBucket then
-        tickBudget = addLiveSelection(live, buckets, bucketPosition, tickBudget);
+        tickBudget = self:AddLiveSelection(live, buckets, bucketPosition, tickBudget);
         isComplete = not live.selectionBucket;
     end
     for position = bucketPosition, #buckets do
@@ -1884,10 +1898,10 @@ function NAP:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
             break;
         end
         local bucket = buckets[position];
-        local fromIndex = (bucket == live.bucket and live.tickIndex > 0) and live.tickIndex + 1 or findFirstTick(bucket, live.minTimestamp);
+        local fromIndex = (bucket == live.bucket and live.tickIndex > 0) and live.tickIndex + 1 or self:FindFirstTick(bucket, live.minTimestamp);
         local toIndex = math_min(bucket.curTickIndex, fromIndex + tickBudget - 1);
         if toIndex >= fromIndex then
-            addTicksToBins(live, bucket, fromIndex, toIndex, nil, excludedAddons);
+            self:AddTicksToBins(live, bucket, fromIndex, toIndex, nil, excludedAddons);
             tickBudget = tickBudget - (toIndex - fromIndex + 1);
         end
         live.bucket = bucket;
@@ -1952,12 +1966,12 @@ end
 --- @param firstBin number
 --- @param lastBin number
 --- @return table<string, number> # [addonName] = total CPU ms in the bins, for addons that are not excluded
-function NAP:GetGraphAddonUsage(bins, firstBin, lastBin)
+function Data:GetGraphAddonUsage(bins, firstBin, lastBin)
     local usage = {};
     if not bins then return usage; end
     if bins.usage and bins.usageFirstBin == firstBin and bins.usageLastBin == lastBin then -- the live bins keep it up to date
         for addonName, addonUsage in pairs(bins.usage) do
-            if not self.db.excludedAddons[addonName] then
+            if not NAP.db.excludedAddons[addonName] then
                 usage[addonName] = addonUsage;
             end
         end
@@ -1965,7 +1979,7 @@ function NAP:GetGraphAddonUsage(bins, firstBin, lastBin)
         return usage;
     end
     for addonName, sums in pairs(bins.sum) do
-        if not NON_ADDON_KEYS[addonName] and not self.db.excludedAddons[addonName] then
+        if not NON_ADDON_KEYS[addonName] and not NAP.db.excludedAddons[addonName] then
             local addonUsage = 0;
             for bin = firstBin, lastBin do
                 addonUsage = addonUsage + (sums[bin] or 0);
@@ -1981,7 +1995,7 @@ end
 
 --- @param selection string[]
 --- @return string # the same for the same addons, in any order
-function NAP:GetGraphSelectionKey(selection)
+function Data:GetGraphSelectionKey(selection)
     local sorted = CopyTable(selection, true);
     table.sort(sorted);
 
@@ -1995,10 +2009,10 @@ end
 --- @param selection string[]
 --- @param onDone fun()
 --- @return boolean started # false if the frames are gone
-function NAP:BuildGraphSelection(snapshot, bins, selection, onDone)
+function Data:BuildGraphSelection(snapshot, bins, selection, onDone)
     local tickRanges = {};
     local tickCount = 0;
-    for _, bucket in ipairs(self.snapshots.buckets) do
+    for _, bucket in ipairs(NAP.snapshots.buckets) do
         local fromIndex, toIndex = self:FindTickRange(bucket, snapshot.startTime, snapshot.endTime);
         if fromIndex then
             t_insert(tickRanges, { bucket = bucket, fromIndex = fromIndex, toIndex = toIndex });
@@ -2018,7 +2032,7 @@ function NAP:BuildGraphSelection(snapshot, bins, selection, onDone)
     bins.selectionKey = self:GetGraphSelectionKey(selection);
     bins.selectionPending = true;
     bins.sum[SELECTION_TOTAL_KEY], bins.peak[SELECTION_TOTAL_KEY] = {}, {};
-    local addTicks = newAddTicksStep(bins, tickRanges, NO_ADDONS, nil, true);
+    local addTicks = self:NewAddTicksStep(bins, tickRanges, NO_ADDONS, nil, true);
     DelayedQueue:Add(DelayedQueue.Priority.Shown, snapshot, true, 'SelectionTotal', function(stopAt)
         if bins.selectionJob ~= job then return true; end -- a newer selection replaced this one
         if not addTicks(stopAt) then return false; end
@@ -2049,13 +2063,13 @@ end
 --- @return table<number, number> sums # bin -> ms
 --- @return table<number, number> peaks # bin -> ms
 --- @return boolean isEstimated # the exclusions changed, so the peaks are estimates
-function NAP:GetGraphAddonTotal(bins, firstBin, lastBin)
+function Data:GetGraphAddonTotal(bins, firstBin, lastBin)
     local builtExcluded = bins.excludedAddons;
     local sums, peaks = bins.sum[TOTAL_ADDON_METRICS_KEY] or {}, bins.peak[TOTAL_ADDON_METRICS_KEY] or {};
     if not builtExcluded then return sums, peaks, false; end
 
     -- an excluded addon without data in these bins doesn't change the total
-    local excludedAddons = self.db.excludedAddons;
+    local excludedAddons = NAP.db.excludedAddons;
     local matches = true;
     for addonName in pairs(excludedAddons) do
         if bins.sum[addonName] and not builtExcluded[addonName] then matches = false; end

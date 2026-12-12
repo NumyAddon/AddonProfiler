@@ -1,5 +1,6 @@
 local thisAddonName, NAP = ...;
 
+local Data = NAP.Data;
 local t_insert = table.insert;
 local pairs = pairs;
 local GetTime = GetTime;
@@ -40,12 +41,10 @@ function NAP:SetFpsTarget(fps)
     if fps == self.db.fpsTarget then return; end
 
     self.db.fpsTarget = fps;
-    if self.ProfilerFrame and self.ProfilerFrame:IsShown() then
+    if self.ProfilerFrame:IsShown() then
         self.ProfilerFrame:DoUpdate(true); -- the % of Budget columns
     end
-    if self.GraphFrame then
-        self.GraphFrame:OnFpsTargetChanged();
-    end
+    self.GraphFrame:OnFpsTargetChanged();
 end
 
 --- Adds the "Frame Budget" submenu: the FPS target slider and the alert settings. Used by the profiler and the graph window.
@@ -224,7 +223,7 @@ function NAP:LOADING_SCREEN_ENABLED()
 end
 
 function NAP:LOADING_SCREEN_DISABLED()
-    self:StartGraphAfterLoadingScreen();
+    Data:StartGraphAfterLoadingScreen();
     -- GetTime() is when the current frame started, and the frame that ends a loading screen can last several seconds
     RunNextFrame(function()
         self.budgetAlertsSuppressedUntil = GetTime() + BUDGET_ALERT_LOADING_SCREEN_GRACE;

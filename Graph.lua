@@ -1,5 +1,6 @@
 local thisAddonName, NAP = ...;
 
+local Data = NAP.Data;
 local math_floor = math.floor;
 local math_ceil = math.ceil;
 local math_max = math.max;
@@ -129,53 +130,15 @@ local Y_AXIS_STEPS = {
     { 8, 2 },
 };
 
---- @param value number
---- @return number niceMax
---- @return number gridSpacing
-local function niceAxis(value)
-    local exponent = math_floor(math.log10(value));
-    local magnitude = 10 ^ exponent;
-    local fraction = value / magnitude;
-    for _, step in ipairs(Y_AXIS_STEPS) do
-        if fraction <= step[1] then
-            return step[1] * magnitude, step[2] * magnitude;
-        end
-    end
-
-    return 10 * magnitude, 2 * magnitude;
-end
-
---- @param seconds number
---- @param useMinutes boolean
---- @return string
-local function formatAxisTime(seconds, useMinutes)
-    local sign = seconds < 0 and '-' or '';
-    seconds = math.abs(seconds);
-    if useMinutes then
-        return ('%s%d:%02d'):format(sign, math_floor(seconds / 60), math_floor(seconds % 60));
-    end
-
-    return ('%s%ds'):format(sign, math_floor(seconds + 0.5));
-end
-
---- @param text string
---- @return string
-local function stripColors(text)
-    return (text:gsub('|c%x%x%x%x%x%x%x%x', ''):gsub('|r', ''));
-end
-
------------------
--- GRAPH FRAME --
------------------
-
 --- @class NAP_GraphFrame: Frame, ButtonFrameTemplate
-local graphFrame = CreateFrame('Frame', 'NumyAddonProfilerGraphFrame', UIParent, 'ButtonFrameTemplate');
-graphFrame:Hide();
+local GraphFrame = CreateFrame('Frame', 'NumyAddonProfilerGraphFrame', UIParent, 'ButtonFrameTemplate');
+NAP.GraphFrame = GraphFrame;
+GraphFrame:Hide();
 
 --- @class NAP_GraphState
 local state = {
     --- @type { type: string, timeRange: number?, snapshot: NAP_Snapshot?, snapshotLabel: string? } # what is shown, from the picks below
-    range = { type = RANGE_TYPE_TIME }, -- timeRange is set in NAP:InitGraphFrame
+    range = { type = RANGE_TYPE_TIME }, -- timeRange is set in GraphFrame:Init
     rangeGroup = RANGE_GROUP_TIME, -- the picked group in the range dropdown; the time range is NAP.db.graphTimeRange
     --- @type NAP_Snapshot? # the picked encounter; nil for "Last Encounter"
     encounterPick = nil,
@@ -194,6 +157,7 @@ local state = {
     lastRedraw = 0,
     isGraphDirty = false,
     isCatchingUp = false, -- the live bins are being rebuilt over several frames
+    isInitialized = false, -- GraphFrame:Init has built the window
     --- @type number? # GetTime() the live graph is held at
     pausedAt = nil,
     --- @type NAP_Bucket[]? # the frames when it was paused; kept while paused, so purging or resetting doesn't take them away
@@ -212,16 +176,569 @@ local state = {
     --- @type NAP_GraphLegendEntry[]? # what the legend list was last built from
     legendBuiltEntries = nil,
 };
-graphFrame.state = state;
+GraphFrame.state = state;
 
-local function hideFramerate()
+function GraphFrame:Init()
+    state.range.timeRange = NAP.db.graphTimeRange;
+
+    self:SetSize(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT);
+    self:SetPoint('CENTER', 0, 0);
+    self:SetMovable(true);
+    self:EnableMouse(true);
+    self:SetToplevel(true);
+    self:SetResizable(true);
+    self:SetClampedToScreen(true);
+    self:SetFrameStrata('MEDIUM');
+    ButtonFrameTemplate_HidePortrait(self);
+    self:SetTitle('|cffe03d02Numy:|r Addon Profiler: Graph');
+    self.Inset:SetPoint('TOPLEFT', 8, -60);
+    self.Inset:SetPoint('BOTTOMRIGHT', -4, 26);
+    self.Inset.Bg:SetColorTexture(0.0627, 0.0627, 0.0627, 1);
+
+    local titleBar = CreateFrame('Frame', nil, self, 'PanelDragBarTemplate');
+    self.TitleBar = titleBar;
+    titleBar:SetPoint('TOPLEFT', 0, 0);
+    titleBar:SetPoint('BOTTOMRIGHT', self, 'TOPRIGHT', 0, -32);
+
+    -- pause and refresh, like the profiler window
+    local playButton = CreateFrame('Button', nil, self);
+    self.PlayButton = playButton;
+    local refreshButton = CreateFrame('Button', nil, self);
+    self.RefreshButton = refreshButton;
+    do
+        playButton:SetPoint('BOTTOMLEFT', 4, 0);
+        playButton:SetSize(32, 32);
+        playButton:SetHitRectInsets(4, 4, 4, 4);
+        playButton:SetNormalTexture('Interface\\Buttons\\UI-SquareButton-Up');
+        playButton:SetPushedTexture('Interface\\Buttons\\UI-SquareButton-Down');
+        playButton:SetHighlightTexture('Interface\\Buttons\\UI-Common-MouseHilight', 'ADD');
+        local playIcon = playButton:CreateTexture(nil, 'OVERLAY');
+        playButton.Icon = playIcon;
+        playIcon:SetSize(11, 15);
+        playIcon:SetPoint('CENTER');
+        playIcon:SetBlendMode('ADD');
+        playIcon:SetTexCoord(10 / 32, 21 / 32, 9 / 32, 24 / 32);
+
+        function playButton:UpdateIcon()
+            if state.pausedAt then
+                self.Icon:SetTexture('Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up');
+                self.Icon:SetVertexColor(1, 1, 1);
+            else
+                self.Icon:SetTexture('Interface\\TimeManager\\PauseButton');
+                self.Icon:SetVertexColor(0.84, 0.81, 0.52);
+            end
+            refreshButton:SetEnabled(state.pausedAt ~= nil);
+        end
+        playButton:SetScript('OnEnter', function()
+            GameTooltip:SetOwner(playButton, 'ANCHOR_RIGHT', -6, -4);
+            GameTooltip:AddLine(state.pausedAt and 'Resume' or 'Pause');
+            GameTooltip:Show();
+        end);
+        playButton:SetScript('OnLeave', function() GameTooltip:Hide(); end);
+        playButton:SetScript('OnMouseDown', function() playIcon:SetPoint('CENTER', -2, -2); end);
+        playButton:SetScript('OnMouseUp', function() playIcon:SetPoint('CENTER', 0, 0); end);
+        playButton:SetScript('OnClick', function()
+            self:SetPausedAt(not state.pausedAt and GetTime() or nil);
+            self:DeferRedraw();
+            if GameTooltip:IsOwned(playButton) then
+                playButton:GetScript('OnEnter')(playButton);
+            end
+        end);
+
+        refreshButton:SetPoint('LEFT', playButton, 'RIGHT', -6, 0);
+        refreshButton:SetSize(32, 32);
+        refreshButton:SetHitRectInsets(4, 4, 4, 4);
+        refreshButton:SetNormalTexture('Interface\\Buttons\\UI-SquareButton-Up');
+        refreshButton:SetPushedTexture('Interface\\Buttons\\UI-SquareButton-Down');
+        refreshButton:SetDisabledTexture('Interface\\Buttons\\UI-SquareButton-Disabled');
+        refreshButton:SetHighlightTexture('Interface\\Buttons\\UI-Common-MouseHilight', 'ADD');
+        local refreshIcon = refreshButton:CreateTexture(nil, 'OVERLAY');
+        refreshButton.Icon = refreshIcon;
+        refreshIcon:SetSize(16, 16);
+        refreshIcon:SetPoint('CENTER', -1, -1);
+        refreshIcon:SetBlendMode('ADD');
+        refreshIcon:SetTexture('Interface\\Buttons\\UI-RefreshButton');
+        refreshButton:SetScript('OnEnter', function()
+            GameTooltip:SetOwner(refreshButton, 'ANCHOR_RIGHT', -6, -4);
+            GameTooltip:AddLine('Update');
+            GameTooltip:Show();
+        end);
+        refreshButton:SetScript('OnLeave', function() GameTooltip:Hide(); end);
+        refreshButton:SetScript('OnMouseDown', function()
+            if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -3, -3); end
+        end);
+        refreshButton:SetScript('OnMouseUp', function()
+            if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -1, -1); end
+        end);
+        refreshButton:SetScript('OnClick', function()
+            self:SetPausedAt(GetTime());
+            self:DeferRedraw();
+        end);
+        playButton:UpdateIcon();
+    end
+
+    local settings = CreateFrame('DropdownButton', nil, self);
+    self.Settings = settings;
+    do
+        settings:SetFrameStrata('HIGH');
+        settings:SetPoint('RIGHT', titleBar, 'RIGHT', -20, 3);
+        settings:SetSize(32, 32);
+        settings.atlasKey = 'GM-icon-settings';
+        settings:SetNormalAtlas(settings.atlasKey);
+        Mixin(settings, ButtonStateBehaviorMixin);
+        function settings:OnButtonStateChanged()
+            local atlas = self.atlasKey;
+            if self:IsDownOver() or self:IsOver() then
+                atlas = atlas .. '-hover';
+            elseif self:IsDown() then
+                atlas = atlas .. '-pressed';
+            end
+            self:GetNormalTexture():SetAtlas(atlas, TextureKitConstants.IgnoreAtlasSize);
+        end
+        settings:OnLoad();
+        settings:HookScript('OnEnter', settings.OnEnter);
+        settings:HookScript('OnLeave', settings.OnLeave);
+        settings:HookScript('OnMouseDown', settings.OnMouseDown);
+        settings:HookScript('OnMouseUp', settings.OnMouseUp);
+        settings:HookScript('OnEnter', function()
+            GameTooltip:SetOwner(settings, 'ANCHOR_TOPRIGHT');
+            GameTooltip:SetText('Settings');
+            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. ' to open settings');
+            GameTooltip:Show();
+        end);
+        settings:HookScript('OnLeave', function() GameTooltip:Hide(); end);
+
+        --- @param rootDescription RootMenuDescriptionProxy
+        settings:SetupMenu(function(_, rootDescription)
+            rootDescription:CreateTitle(INTERFACE_OPTIONS);
+            NAP:CreateCloseOnEscMenu(rootDescription, 'graphCloseOnEsc');
+
+            local budgetLine = rootDescription:CreateCheckbox('Show Budget Line', function() return NAP.db.graphShowBudgetLine; end, function()
+                NAP.db.graphShowBudgetLine = not NAP.db.graphShowBudgetLine;
+                self:DeferRedraw();
+
+                return MenuResponse.Refresh;
+            end);
+            budgetLine:SetTitleAndTextTooltip('Show Budget Line', 'Show the frame budget as a line in the CPU time graphs, and the FPS target in the Framerate graph.');
+
+            local slider = rootDescription:CreateCheckbox('Show FPS Target Slider', function() return NAP.db.graphShowFpsTargetSlider; end, function()
+                NAP.db.graphShowFpsTargetSlider = not NAP.db.graphShowFpsTargetSlider;
+                self.FpsTargetSlider:SetShown(NAP.db.graphShowFpsTargetSlider);
+                self:UpdateTableButtonPoint();
+
+                return MenuResponse.Refresh;
+            end);
+            slider:SetTitleAndTextTooltip('Show FPS Target Slider', 'Show the FPS target slider at the bottom of the window. You can also change the FPS target in the Frame Budget menu.');
+
+            local resetSize = rootDescription:CreateButton('Reset Size', function()
+                self:SetSize(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT);
+            end);
+            resetSize:SetTitleAndTextTooltip('Reset Size', 'Reset the window size to the default.');
+
+            rootDescription:CreateDivider();
+            rootDescription:CreateTitle('Shared Settings');
+            NAP:CreateSharedSettings(rootDescription);
+
+            rootDescription:CreateDivider();
+            rootDescription:CreateButton('Open Addon Profiler', function()
+                if not NAP.ProfilerFrame:IsShown() then
+                    NAP:ToggleFrame();
+                end
+            end);
+        end);
+    end
+
+    local fpsTargetSlider = CreateFrame('Frame', nil, self, 'MinimalSliderWithSteppersTemplate');
+    self.FpsTargetSlider = fpsTargetSlider;
+    do
+        fpsTargetSlider:SetPoint('BOTTOMLEFT', 140, 3); -- right of the pause and refresh buttons, with room for the label
+        fpsTargetSlider:SetSize(200, 20); -- the template is 40 tall; this keeps it inside the bottom strip, below the plot
+        local formatters = {
+            [MinimalSliderWithSteppersMixin.Label.Left] = function() return 'FPS Target'; end,
+            [MinimalSliderWithSteppersMixin.Label.Right] = function(value)
+                return ('%d FPS (%.1f ms)'):format(value, 1000 / value);
+            end,
+        };
+        fpsTargetSlider:Init(NAP:GetFpsTarget(), NAP.FPS_TARGET_MIN, NAP.FPS_TARGET_MAX, NAP.FPS_TARGET_MAX - NAP.FPS_TARGET_MIN, formatters);
+        fpsTargetSlider:RegisterCallback(MinimalSliderWithSteppersMixin.Event.OnValueChanged, function(_, value)
+            NAP:SetFpsTarget(value);
+        end, self);
+        fpsTargetSlider.Slider:HookScript('OnEnter', function()
+            GameTooltip:SetOwner(fpsTargetSlider, 'ANCHOR_TOP');
+            GameTooltip:AddLine('FPS Target');
+            GameTooltip:AddLine('The FPS you\'re aiming for. The budget line, the row tooltips and the frame budget alerts compare CPU time with the time available per frame at this FPS.', 1, 1, 1, true);
+            GameTooltip_AddInstructionLine(GameTooltip, '/nap fps <number>');
+            GameTooltip:Show();
+        end);
+        fpsTargetSlider.Slider:HookScript('OnLeave', function()
+            GameTooltip:Hide();
+        end);
+        fpsTargetSlider:SetShown(NAP.db.graphShowFpsTargetSlider);
+    end
+
+    local tableButton = CreateFrame('Button', nil, self, 'UIPanelButtonTemplate, UIButtonTemplate');
+    self.TableButton = tableButton;
+    do
+        tableButton:SetText('Table');
+        tableButton:SetScript('OnEnter', function()
+            GameTooltip:SetOwner(tableButton, 'ANCHOR_TOPLEFT', 0, 0);
+            GameTooltip:AddLine(HIGHLIGHT_FONT_COLOR:WrapTextInColorCode('Show the table'));
+            GameTooltip:AddLine('CPU time per addon, over the selected history range.', nil, nil, nil, true);
+            GameTooltip_AddInstructionLine(GameTooltip, '/nap');
+            GameTooltip:Show();
+        end);
+        tableButton:SetScript('OnLeave', function()
+            GameTooltip:Hide();
+        end);
+        tableButton.padding = 40;
+        DynamicResizeButton_Resize(tableButton);
+        tableButton:SetOnClickHandler(function()
+            NAP:ToggleFrame();
+        end);
+
+        self:UpdateTableButtonPoint();
+    end
+
+    local resizeButton = CreateFrame('Button', nil, self, 'PanelResizeButtonTemplate');
+    self.ResizeButton = resizeButton;
+    self:SetResizeBounds(MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
+    resizeButton:Init(self, MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
+    resizeButton:SetPoint('BOTTOMRIGHT', -4, 4);
+
+    --- @type NAP_LineGraph
+    local plot = Mixin(CreateFrame('Frame', 'NumyAddonProfilerGraphFrame_Plot', self.Inset), NAP.LineGraphMixin);
+    self.Plot = plot;
+    do
+        plot:SetPoint('TOPLEFT', self.Inset, 'TOPLEFT', 6, -22);
+        plot:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
+        plot:OnLoad(GRID_COLOR);
+    end
+
+    local unitLabel = self.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
+    self.UnitLabel = unitLabel;
+    unitLabel:SetPoint('BOTTOMLEFT', plot, 'TOPLEFT', 0, 6);
+    unitLabel:SetJustifyH('LEFT');
+
+    local fpsUnitLabel = self.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
+    self.FpsUnitLabel = fpsUnitLabel;
+    fpsUnitLabel:SetPoint('BOTTOMRIGHT', plot, 'TOPRIGHT', 0, 6);
+    fpsUnitLabel:SetText('FPS');
+    fpsUnitLabel:Hide();
+
+    local messageText = self.Inset:CreateFontString(nil, 'OVERLAY', 'GameFontHighlightLarge');
+    self.MessageText = messageText;
+    do
+        messageText:SetPoint('CENTER', plot, 'CENTER', 0, 10);
+        messageText:SetWidth(400);
+        messageText:Hide();
+    end
+
+    local activeModeButton = CreateFrame('Button', nil, self.Inset, 'UIPanelButtonTemplate');
+    self.ActiveModeButton = activeModeButton;
+    do
+        activeModeButton:SetText('Switch to Active Mode');
+        activeModeButton:SetFrameLevel(plot:GetFrameLevel() + 15);
+        activeModeButton:SetWidth(180);
+        activeModeButton:SetPoint('TOP', messageText, 'BOTTOM', 0, -10);
+        activeModeButton:SetScript('OnClick', function()
+            Data:SwitchMode(MODE_ACTIVE);
+        end);
+        activeModeButton:Hide();
+    end
+
+    self.xLabelPool = CreateFontStringPool(self.Inset, 'ARTWORK', 0, 'GameFontHighlightSmall');
+    self.fpsLabelPool = CreateFontStringPool(plot.TextFrame, 'OVERLAY', 0, 'GameFontDisableSmall');
+
+    local legend = CreateFrame('Frame', nil, self.Inset);
+    self.Legend = legend;
+    do
+        legend:SetPoint('TOPLEFT', plot, 'TOPRIGHT', 8, 0);
+        legend:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -4, 20);
+        local background = self.Inset:CreateTexture(nil, 'BACKGROUND', nil, -4); -- on the inset, so its border draws over it
+        background:SetPoint('TOPLEFT', self.Inset, 'TOPRIGHT', -LEGEND_WIDTH + 8, 0);
+        background:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', 0, 0);
+        background:SetColorTexture(0.0275, 0.0275, 0.0275, 1);
+        local scrollBox = CreateFrame('Frame', nil, legend, 'WowScrollBoxList');
+        legend.ScrollBox = scrollBox;
+        local scrollBar = CreateFrame('EventFrame', nil, legend, 'MinimalScrollBar');
+        legend.ScrollBar = scrollBar;
+        scrollBar:SetPoint('TOPRIGHT', 0, 0);
+        scrollBar:SetPoint('BOTTOMRIGHT', 0, 0);
+        local view = CreateScrollBoxListLinearView();
+        view:SetElementExtent(LEGEND_ENTRY_HEIGHT);
+        view:SetElementInitializer('Button', function(button, entry)
+            self:InitLegendEntry(button, entry);
+        end);
+        ScrollUtil.InitScrollBoxListWithScrollBar(scrollBox, scrollBar, view);
+        local anchorsWithBar = {
+            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
+            CreateAnchor('BOTTOMRIGHT', scrollBar, 'BOTTOMLEFT', -2, 0),
+        };
+        local anchorsWithoutBar = {
+            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
+            CreateAnchor('BOTTOMRIGHT', legend, 'BOTTOMRIGHT', 0, 0),
+        };
+        ScrollUtil.AddManagedScrollBarVisibilityBehavior(scrollBox, scrollBar, anchorsWithBar, anchorsWithoutBar);
+    end
+
+    local hover = CreateFrame('Frame', nil, self.Inset);
+    self.Hover = hover;
+    do
+        hover:SetAllPoints(plot);
+        hover:SetFrameLevel(plot.TextFrame:GetFrameLevel() + 1);
+        hover:SetMouseMotionEnabled(true);
+        local cursorLine = hover:CreateTexture(nil, 'OVERLAY');
+        cursorLine:SetColorTexture(1, 1, 1, 0.35);
+        cursorLine:SetWidth(1);
+        cursorLine:Hide();
+        hover.CursorLine = cursorLine;
+        hover.hoveredBin = nil;
+        hover:SetScript('OnEnter', function()
+            hover:SetScript('OnUpdate', function() self:UpdateHover(); end);
+        end);
+        hover:SetScript('OnLeave', function()
+            hover:SetScript('OnUpdate', nil);
+            hover.hoveredBin = nil;
+            cursorLine:Hide();
+            if GameTooltip:IsOwned(hover) then GameTooltip:Hide(); end
+        end);
+    end
+
+    local typeDropdown = CreateFrame('DropdownButton', nil, self, 'WowStyle1DropdownTemplate');
+    self.TypeDropdown = typeDropdown;
+    do
+        typeDropdown:SetPoint('TOPLEFT', 16, -31);
+        typeDropdown:SetWidth(180);
+        typeDropdown:EnableMouseWheel(true);
+        --- @param rootDescription RootMenuDescriptionProxy
+        typeDropdown:SetSelectionText(function() return GRAPH_TYPES[NAP.db.graphType].title; end);
+        typeDropdown:SetupMenu(function(_, rootDescription)
+            rootDescription:CreateTitle('Graph');
+            local isSelected = GenerateClosure(self.IsGraphTypeSelected, self);
+            local setSelected = GenerateClosure(self.SelectGraphType, self);
+            local cpuTime = rootDescription:CreateRadio(
+                'CPU Time',
+                function() return GRAPH_TYPES[NAP.db.graphType].isCpuTime or false; end,
+                function() self:SelectGraphType(GRAPH_TYPES[NAP.db.graphCpuTimeType] and NAP.db.graphCpuTimeType or GRAPH_TYPE_AVERAGE); end
+            );
+            cpuTime:SetTitleAndTextTooltip('CPU Time', 'CPU time per frame: the average, the peak, or both.');
+            cpuTime:SetSelectionIgnored(); -- its options are picked, also with the mouse wheel
+            cpuTime:SetShouldRespondIfSubmenu(true); -- clicking it closes the menu, like the other graphs
+            for _, graphType in ipairs(CPU_TIME_GRAPH_TYPES) do
+                local info = GRAPH_TYPES[graphType];
+                local radio = cpuTime:CreateRadio(info.option, isSelected, setSelected, graphType);
+                radio:SetTitleAndTextTooltip(info.title, info.tooltip);
+            end
+            for _, graphType in ipairs(GRAPH_TYPE_ORDER) do
+                local info = GRAPH_TYPES[graphType];
+                local radio = rootDescription:CreateRadio(info.title, isSelected, setSelected, graphType);
+                radio:SetTitleAndTextTooltip(info.title, info.tooltip);
+            end
+        end);
+    end
+
+    local rangeDropdown = CreateFrame('DropdownButton', nil, self, 'WowStyle1DropdownTemplate');
+    self.RangeDropdown = rangeDropdown;
+    do
+        rangeDropdown:SetPoint('LEFT', typeDropdown, 'RIGHT', 8, 0);
+        rangeDropdown:SetWidth(200);
+
+        local isGroupSelected = GenerateClosure(self.IsRangeGroupSelected, self);
+        local selectGroup = GenerateClosure(self.SelectRangeGroup, self);
+        local isTimeRangeSelected = GenerateClosure(self.IsTimeRangeSelected, self);
+        local selectTimeRange = GenerateClosure(self.SelectTimeRange, self);
+        local isEncounterSelected = GenerateClosure(self.IsEncounterSelected, self);
+        local selectEncounter = GenerateClosure(self.SelectEncounter, self);
+        local isKeystoneSelected = GenerateClosure(self.IsKeystoneSelected, self);
+        local selectKeystone = GenerateClosure(self.SelectKeystone, self);
+
+        --- @param rootDescription RootMenuDescriptionProxy
+        rangeDropdown:SetupMenu(function(_, rootDescription)
+            rootDescription:CreateTitle('Range');
+            local timeRange = rootDescription:CreateRadio('Last X Seconds', isGroupSelected, selectGroup, RANGE_GROUP_TIME);
+            timeRange:SetTitleAndTextTooltip('Last X Seconds', 'Live graph of the most recent data. Only available in Active Mode.');
+            for _, seconds in ipairs(NAP.HISTORY_TIME_RANGES) do
+                timeRange:CreateRadio(SecondsToTime(seconds, false, true), isTimeRangeSelected, selectTimeRange, seconds);
+            end
+
+            local encounters = rootDescription:CreateRadio('Encounters', isGroupSelected, selectGroup, RANGE_GROUP_ENCOUNTER);
+            encounters:SetTitleAndTextTooltip('Encounters', 'Boss encounters recorded in Active Mode. Graphs are saved between sessions while Persist Encounter Snapshots is enabled.');
+            local hasEncounter = self:FindSnapshot(NAP.encounterSnapshots, self.FormatEncounter, nil) ~= nil;
+            if hasEncounter then
+                encounters:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, false);
+            end
+            for index, encounterData in ipairs_reverse(NAP.encounterSnapshots) do
+                if Data:HasSnapshotGraph(encounterData.snapshot) then
+                    encounters:CreateRadio(self:FormatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData.snapshot);
+                end
+            end
+            encounters:SetEnabled(hasEncounter);
+
+            local keystones = rootDescription:CreateRadio('Keystone Dungeons', isGroupSelected, selectGroup, RANGE_GROUP_KEYSTONE);
+            keystones:SetTitleAndTextTooltip('Keystone Dungeons', 'Keystone dungeons recorded in Active Mode. Graphs are saved between sessions while Persist Keystone Dungeon Snapshots is enabled.');
+            local hasKeystone = self:FindSnapshot(NAP.challengeModeSnapshots, self.FormatKeystone, nil) ~= nil;
+            if hasKeystone then
+                keystones:CreateRadio(LAST_KEYSTONE, isKeystoneSelected, selectKeystone, false);
+            end
+            for index, keyData in ipairs_reverse(NAP.challengeModeSnapshots) do
+                if Data:HasSnapshotGraph(keyData.snapshot) then
+                    keystones:CreateRadio(self:FormatKeystone(index, keyData), isKeystoneSelected, selectKeystone, keyData.snapshot);
+                end
+            end
+            keystones:SetEnabled(hasKeystone);
+
+            local combat = self:FindLatestCombat();
+            local lastCombat = rootDescription:CreateRadio(self:FormatLastCombat(combat), isGroupSelected, selectGroup, RANGE_GROUP_COMBAT);
+            lastCombat:SetEnabled(combat ~= nil);
+            lastCombat:SetTitleAndTextTooltip('Last Combat', 'Only available for fights recorded in Active Mode during this session.');
+        end);
+    end
+
+    local addonsDropdown = CreateFrame('DropdownButton', nil, self, 'WowStyle1DropdownTemplate');
+    self.AddonsDropdown = addonsDropdown;
+    do
+        addonsDropdown:SetPoint('LEFT', rangeDropdown, 'RIGHT', 8, 0);
+        addonsDropdown:SetWidth(160);
+        addonsDropdown:OverrideText('Addons');
+
+        local isTotalSelected = GenerateClosure(self.IsAddonTotalShown, self);
+        local toggleTotal = GenerateClosure(self.ToggleAddonTotal, self);
+        local isSelectionTotalSelected = GenerateClosure(self.IsSelectionTotalShown, self);
+        local toggleSelectionTotal = GenerateClosure(self.ToggleSelectionTotal, self);
+        local isFramerateModeSelected = GenerateClosure(self.IsFramerateModeSelected, self);
+        local toggleFramerateMode = GenerateClosure(self.ToggleFramerateMode, self);
+        local isSelectionSelected = GenerateClosure(self.IsAddonSelectionSelected, self);
+        local toggleSelection = GenerateClosure(self.ToggleAddonSelection, self);
+        local isAddonSelected = GenerateClosure(self.IsAddonPinned, self);
+        local toggleAddon = GenerateClosure(self.ToggleAddonPin, self);
+
+        --- @param rootDescription RootMenuDescriptionProxy
+        addonsDropdown:SetupMenu(function(_, rootDescription)
+            rootDescription:CreateTitle('Addons');
+            local total = rootDescription:CreateCheckbox(NAP:GetAddonTitle(TOTAL_KEY), isTotalSelected, toggleTotal);
+            total:SetTitleAndTextTooltip('Addon Total', 'All addons combined, without excluded addons. Not shown on the Share of Addon CPU graph.');
+            local selectionTotal = rootDescription:CreateCheckbox(NAP:GetAddonTitle(SELECTION_TOTAL_KEY), isSelectionTotalSelected, toggleSelectionTotal);
+            selectionTotal:SetTitleAndTextTooltip('Selection Total', 'The addons shown in the graph combined.');
+            local framerateMs = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (as ms)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_MS);
+            framerateMs:SetTitleAndTextTooltip('Framerate (as ms)', 'Show how long each frame took, on the same scale as the CPU time, with the matching FPS on the right. A higher line means a lower framerate; above the budget line, you\'re below your FPS target. On the Peak graph, this is the slowest frame. Not shown on the Share of Addon CPU graph.');
+            framerateMs:SetEnabled(NAP.db.graphType ~= GRAPH_TYPE_SHARE);
+            local framerateSeparate = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (separated)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_SEPARATE);
+            framerateSeparate:SetTitleAndTextTooltip('Framerate (separated)', 'Show the frames per second, on its own scale on the right. A higher line means a higher framerate; it doesn\'t line up with the budget line. On the Peak graph, this is the lowest FPS. Not shown on the Share of Addon CPU graph.');
+            framerateSeparate:SetEnabled(NAP.db.graphType ~= GRAPH_TYPE_SHARE);
+            local top = rootDescription:CreateCheckbox(('Top %d'):format(AUTO_TOP_COUNT), isSelectionSelected, toggleSelection, SELECTION_TOP);
+            top:SetTitleAndTextTooltip(('Top %d'):format(AUTO_TOP_COUNT), ('Also show the %d addons that used the most CPU time in the shown range, next to the pinned addons.'):format(AUTO_TOP_COUNT));
+            local all = rootDescription:CreateCheckbox('All Addons', isSelectionSelected, toggleSelection, SELECTION_ALL);
+            all:SetTitleAndTextTooltip('All Addons', 'Show every addon that used CPU time in the shown range. Many lines make each redraw slower.');
+            rootDescription:CreateDivider();
+            rootDescription:CreateTitle('Pinned Addons');
+            local unpinAll = rootDescription:CreateButton('Unpin All', function()
+                wipe(NAP.db.graphAddons);
+                state.lastAutoRank = 0;
+                self:DeferRedraw();
+
+                return MenuResponse.Refresh;
+            end);
+            unpinAll:SetEnabled(function() return next(NAP.db.graphAddons) ~= nil; end);
+
+            local usage = self:GetAddonUsage();
+            local bins = self:GetBinsAndRange();
+            local addonNames = {};
+            for addonName in pairs(usage) do
+                t_insert(addonNames, addonName);
+            end
+            table.sort(addonNames, function(a, b)
+                if usage[a] ~= usage[b] then return usage[a] > usage[b]; end
+
+                return a < b;
+            end);
+            local shownAddons = state.rendered and state.rendered.addonKeys or {};
+            for _, addonName in ipairs(addonNames) do
+                local title = NAP:GetAddonTitle(addonName, bins and bins.titles);
+                local checkbox = rootDescription:CreateCheckbox(title, isAddonSelected, toggleAddon, addonName);
+                checkbox:SetTooltip(function(tooltip)
+                    GameTooltip_SetTitle(tooltip, title);
+                    GameTooltip_AddNormalLine(tooltip, 'Pin this addon, so it is always shown.');
+                    local maxSeries = self:GetMaxAddonLines();
+                    if #shownAddons >= maxSeries and not tContains(shownAddons, addonName) then
+                        GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING:format(maxSeries));
+                    end
+                end);
+            end
+            rootDescription:SetScrollMode(400);
+        end);
+    end
+
+    self:SetScript('OnShow', function(frame)
+        frame:UpdateRangeText();
+        frame:Redraw(true); -- right away, rather than showing the lines of when it was hidden for a frame
+    end);
+    self:SetScript('OnHide', function()
+        state.rendered = nil;
+    end);
+    -- hooked: the resize button's Init wraps the OnSizeChanged script that existed at the time
+    self:HookScript('OnSizeChanged', function()
+        state.resizedAt = GetTime();
+    end);
+    self:SetScript('OnUpdate', self.OnUpdate);
+
+    local BlizzMoveAPI = _G.BlizzMoveAPI;
+    if BlizzMoveAPI then
+        BlizzMoveAPI:RegisterAddOnFrames({
+            [thisAddonName] = {
+                [self:GetName()] = {
+                    SubFrames = {
+                        [self:GetName() .. '.TitleBar'] = {},
+                    },
+                },
+            },
+        });
+    end
+    state.isInitialized = true;
+end
+
+--- @param value number
+--- @return number niceMax
+--- @return number gridSpacing
+function GraphFrame:NiceAxis(value)
+    local exponent = math_floor(math.log10(value));
+    local magnitude = 10 ^ exponent;
+    local fraction = value / magnitude;
+    for _, step in ipairs(Y_AXIS_STEPS) do
+        if fraction <= step[1] then
+            return step[1] * magnitude, step[2] * magnitude;
+        end
+    end
+
+    return 10 * magnitude, 2 * magnitude;
+end
+
+--- @param seconds number
+--- @param useMinutes boolean
+--- @return string
+function GraphFrame:FormatAxisTime(seconds, useMinutes)
+    local sign = seconds < 0 and '-' or '';
+    seconds = math.abs(seconds);
+    if useMinutes then
+        return ('%s%d:%02d'):format(sign, math_floor(seconds / 60), math_floor(seconds % 60));
+    end
+
+    return ('%s%ds'):format(sign, math_floor(seconds + 0.5));
+end
+
+--- @param text string
+--- @return string
+function GraphFrame:StripColors(text)
+    return (text:gsub('|c%x%x%x%x%x%x%x%x', ''):gsub('|r', ''));
+end
+
+function GraphFrame:HideFramerate()
     state.lastFramerateMode = NAP.db.graphFramerateMode or state.lastFramerateMode;
     NAP.db.graphFramerateMode = nil;
 end
 
 --- @param encounterData NAP_EncounterSnapshot
 --- @return string
-local function formatEncounter(index, encounterData)
+function GraphFrame:FormatEncounter(index, encounterData)
     local label = ('%d - %s (%s)'):format(index, encounterData.name, encounterData.kill and 'Kill' or 'Wipe');
 
     return encounterData.isCurrentSession and label or PERSISTED_SNAPSHOT_MARKUP .. ' ' .. label;
@@ -229,29 +746,29 @@ end
 
 --- @param keyData NAP_ChallengeModeSnapshot
 --- @return string
-local function formatKeystone(index, keyData)
+function GraphFrame:FormatKeystone(index, keyData)
     local label = ('%d - %s +%d (%s)'):format(index, keyData.mapName or 'unknown', keyData.level or 0, keyData.completed and 'Completed' or 'Exited');
 
     return keyData.isCurrentSession and label or PERSISTED_SNAPSHOT_MARKUP .. ' ' .. label;
 end
 
 --- @param collection NAP_EncounterSnapshot[]|NAP_ChallengeModeSnapshot[]
---- @param format fun(index: number, data: table): string
+--- @param format fun(self: NAP_GraphFrame, index: number, data: table): string # FormatEncounter or FormatKeystone
 --- @param pick NAP_Snapshot? # nil for the newest
 --- @return NAP_Snapshot? snapshot # one with a finished graph
 --- @return string? label
-local function findSnapshot(collection, format, pick)
+function GraphFrame:FindSnapshot(collection, format, pick)
     for index, data in ipairs_reverse(collection) do
-        if NAP:HasSnapshotGraph(data.snapshot) and (pick == nil or pick == data.snapshot) then
-            return data.snapshot, format(index, data);
+        if Data:HasSnapshotGraph(data.snapshot) and (pick == nil or pick == data.snapshot) then
+            return data.snapshot, format(self, index, data);
         end
     end
 end
 
 --- @return NAP_Snapshot? # the newest combat with a finished graph
-local function findLatestCombat()
+function GraphFrame:FindLatestCombat()
     for _, combatData in ipairs_reverse(NAP.combatSnapshots) do
-        if NAP:HasSnapshotGraph(combatData.snapshot) then
+        if Data:HasSnapshotGraph(combatData.snapshot) then
             return combatData.snapshot;
         end
     end
@@ -259,13 +776,13 @@ end
 
 --- @param combat NAP_Snapshot?
 --- @return string
-local function formatLastCombat(combat)
-    return combat and ('Last Combat (%s)'):format(formatAxisTime(combat.endTime - combat.startTime, true)) or 'Last Combat';
+function GraphFrame:FormatLastCombat(combat)
+    return combat and ('Last Combat (%s)'):format(self:FormatAxisTime(combat.endTime - combat.startTime, true)) or 'Last Combat';
 end
 
 --- @param keys string[]
 --- @return table<string, number[]>
-local function assignColors(keys)
+function GraphFrame:AssignColors(keys)
     local inUse, colors = {}, {};
     local overflowCount = 0;
     local keep = {};
@@ -307,638 +824,167 @@ local function assignColors(keys)
     return colors;
 end
 
-function NAP:ToggleGraphFrame()
-    if not self.GraphFrame then
-        self:InitGraphFrame();
-    end
-    self.GraphFrame:SetShown(not self.GraphFrame:IsShown());
+--- @param graphType string
+--- @return boolean
+function GraphFrame:IsGraphTypeSelected(graphType)
+    return NAP.db.graphType == graphType;
 end
 
---- Rebuild the live bins on the next redraw, e.g. after the excluded addons changed.
-function NAP:InvalidateGraph()
-    if self.GraphFrame then
-        self.GraphFrame:Invalidate();
+--- @param graphType string
+function GraphFrame:SelectGraphType(graphType)
+    NAP.db.graphType = graphType;
+    if GRAPH_TYPES[graphType].isCpuTime then
+        NAP.db.graphCpuTimeType = graphType;
     end
+    self:DeferRedraw();
 end
 
-function NAP:InitGraphFrame()
-    self.GraphFrame = graphFrame;
-    state.range.timeRange = self.db.graphTimeRange;
+--- @param group string
+--- @return boolean
+function GraphFrame:IsRangeGroupSelected(group)
+    return state.rangeGroup == group;
+end
 
-    graphFrame:SetSize(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT);
-    graphFrame:SetPoint('CENTER', 0, 0);
-    graphFrame:SetMovable(true);
-    graphFrame:EnableMouse(true);
-    graphFrame:SetToplevel(true);
-    graphFrame:SetResizable(true);
-    graphFrame:SetClampedToScreen(true);
-    graphFrame:SetFrameStrata('MEDIUM');
-    ButtonFrameTemplate_HidePortrait(graphFrame);
-    graphFrame:SetTitle('|cffe03d02Numy:|r Addon Profiler: Graph');
-    graphFrame.Inset:SetPoint('TOPLEFT', 8, -60);
-    graphFrame.Inset:SetPoint('BOTTOMRIGHT', -4, 26);
-    graphFrame.Inset.Bg:SetColorTexture(0.0627, 0.0627, 0.0627, 1);
+--- Like the main frame: each group of the range dropdown keeps its own pick, and picking keeps the menu open
+--- @param group string
+function GraphFrame:SelectRangeGroup(group)
+    state.rangeGroup = group;
+    self:ApplyRange();
 
-    local titleBar = CreateFrame('Frame', nil, graphFrame, 'PanelDragBarTemplate');
-    graphFrame.TitleBar = titleBar;
-    titleBar:SetPoint('TOPLEFT', 0, 0);
-    titleBar:SetPoint('BOTTOMRIGHT', graphFrame, 'TOPRIGHT', 0, -32);
+    return MenuResponse.Refresh;
+end
 
-    -- pause and refresh, like the profiler window
-    local playButton = CreateFrame('Button', nil, graphFrame);
-    graphFrame.PlayButton = playButton;
-    local refreshButton = CreateFrame('Button', nil, graphFrame);
-    graphFrame.RefreshButton = refreshButton;
-    do
-        playButton:SetPoint('BOTTOMLEFT', 4, 0);
-        playButton:SetSize(32, 32);
-        playButton:SetHitRectInsets(4, 4, 4, 4);
-        playButton:SetNormalTexture('Interface\\Buttons\\UI-SquareButton-Up');
-        playButton:SetPushedTexture('Interface\\Buttons\\UI-SquareButton-Down');
-        playButton:SetHighlightTexture('Interface\\Buttons\\UI-Common-MouseHilight', 'ADD');
-        local playIcon = playButton:CreateTexture(nil, 'OVERLAY');
-        playButton.Icon = playIcon;
-        playIcon:SetSize(11, 15);
-        playIcon:SetPoint('CENTER');
-        playIcon:SetBlendMode('ADD');
-        playIcon:SetTexCoord(10 / 32, 21 / 32, 9 / 32, 24 / 32);
+--- @param seconds number
+--- @return boolean
+function GraphFrame:IsTimeRangeSelected(seconds)
+    return NAP.db.graphTimeRange == seconds;
+end
 
-        function playButton:UpdateIcon()
-            if state.pausedAt then
-                self.Icon:SetTexture('Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up');
-                self.Icon:SetVertexColor(1, 1, 1);
-            else
-                self.Icon:SetTexture('Interface\\TimeManager\\PauseButton');
-                self.Icon:SetVertexColor(0.84, 0.81, 0.52);
-            end
-            refreshButton:SetEnabled(state.pausedAt ~= nil);
-        end
-        playButton:SetScript('OnEnter', function()
-            GameTooltip:SetOwner(playButton, 'ANCHOR_RIGHT', -6, -4);
-            GameTooltip:AddLine(state.pausedAt and 'Resume' or 'Pause');
-            GameTooltip:Show();
-        end);
-        playButton:SetScript('OnLeave', function() GameTooltip:Hide(); end);
-        playButton:SetScript('OnMouseDown', function() playIcon:SetPoint('CENTER', -2, -2); end);
-        playButton:SetScript('OnMouseUp', function() playIcon:SetPoint('CENTER', 0, 0); end);
-        playButton:SetScript('OnClick', function()
-            graphFrame:SetPausedAt(not state.pausedAt and GetTime() or nil);
-            graphFrame:DeferRedraw();
-            if GameTooltip:IsOwned(playButton) then
-                playButton:GetScript('OnEnter')(playButton);
-            end
-        end);
+--- @param seconds number
+function GraphFrame:SelectTimeRange(seconds)
+    NAP.db.graphTimeRange = seconds;
 
-        refreshButton:SetPoint('LEFT', playButton, 'RIGHT', -6, 0);
-        refreshButton:SetSize(32, 32);
-        refreshButton:SetHitRectInsets(4, 4, 4, 4);
-        refreshButton:SetNormalTexture('Interface\\Buttons\\UI-SquareButton-Up');
-        refreshButton:SetPushedTexture('Interface\\Buttons\\UI-SquareButton-Down');
-        refreshButton:SetDisabledTexture('Interface\\Buttons\\UI-SquareButton-Disabled');
-        refreshButton:SetHighlightTexture('Interface\\Buttons\\UI-Common-MouseHilight', 'ADD');
-        local refreshIcon = refreshButton:CreateTexture(nil, 'OVERLAY');
-        refreshButton.Icon = refreshIcon;
-        refreshIcon:SetSize(16, 16);
-        refreshIcon:SetPoint('CENTER', -1, -1);
-        refreshIcon:SetBlendMode('ADD');
-        refreshIcon:SetTexture('Interface\\Buttons\\UI-RefreshButton');
-        refreshButton:SetScript('OnEnter', function()
-            GameTooltip:SetOwner(refreshButton, 'ANCHOR_RIGHT', -6, -4);
-            GameTooltip:AddLine('Update');
-            GameTooltip:Show();
-        end);
-        refreshButton:SetScript('OnLeave', function() GameTooltip:Hide(); end);
-        refreshButton:SetScript('OnMouseDown', function()
-            if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -3, -3); end
-        end);
-        refreshButton:SetScript('OnMouseUp', function()
-            if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -1, -1); end
-        end);
-        refreshButton:SetScript('OnClick', function()
-            graphFrame:SetPausedAt(GetTime());
-            graphFrame:DeferRedraw();
-        end);
-        playButton:UpdateIcon();
+    return self:SelectRangeGroup(RANGE_GROUP_TIME);
+end
+
+--- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
+--- @return boolean
+function GraphFrame:IsEncounterSelected(snapshot)
+    if not snapshot then return state.encounterPick == nil; end
+
+    return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == self:FindSnapshot(NAP.encounterSnapshots, self.FormatEncounter, nil));
+end
+
+--- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
+function GraphFrame:SelectEncounter(snapshot)
+    state.encounterPick = snapshot or nil;
+
+    return self:SelectRangeGroup(RANGE_GROUP_ENCOUNTER);
+end
+
+--- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
+--- @return boolean
+function GraphFrame:IsKeystoneSelected(snapshot)
+    if not snapshot then return state.keystonePick == nil; end
+
+    return state.keystonePick == snapshot or (state.keystonePick == nil and snapshot == self:FindSnapshot(NAP.challengeModeSnapshots, self.FormatKeystone, nil));
+end
+
+--- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
+function GraphFrame:SelectKeystone(snapshot)
+    state.keystonePick = snapshot or nil;
+
+    return self:SelectRangeGroup(RANGE_GROUP_KEYSTONE);
+end
+
+--- @return boolean
+function GraphFrame:IsAddonTotalShown()
+    return NAP.db.graphShowTotal;
+end
+
+function GraphFrame:ToggleAddonTotal()
+    NAP.db.graphShowTotal = not NAP.db.graphShowTotal;
+    self:DeferRedraw();
+
+    return MenuResponse.Refresh;
+end
+
+--- @return boolean
+function GraphFrame:IsSelectionTotalShown()
+    return NAP.db.graphShowSelectionTotal;
+end
+
+function GraphFrame:ToggleSelectionTotal()
+    NAP.db.graphShowSelectionTotal = not NAP.db.graphShowSelectionTotal;
+    self:DeferRedraw();
+
+    return MenuResponse.Refresh;
+end
+
+--- @param mode string
+--- @return boolean
+function GraphFrame:IsFramerateModeSelected(mode)
+    return NAP.db.graphFramerateMode == mode;
+end
+
+--- The two Framerate options exclude each other; unchecking the active one hides the framerate line
+--- @param mode string
+function GraphFrame:ToggleFramerateMode(mode)
+    if NAP.db.graphFramerateMode == mode then
+        self:HideFramerate();
+    else
+        NAP.db.graphFramerateMode = mode;
     end
+    self:DeferRedraw();
 
-    local settings = CreateFrame('DropdownButton', nil, graphFrame);
-    graphFrame.Settings = settings;
-    do
-        settings:SetFrameStrata('HIGH');
-        settings:SetPoint('RIGHT', titleBar, 'RIGHT', -20, 3);
-        settings:SetSize(32, 32);
-        settings.atlasKey = 'GM-icon-settings';
-        settings:SetNormalAtlas(settings.atlasKey);
-        Mixin(settings, ButtonStateBehaviorMixin);
-        function settings:OnButtonStateChanged()
-            local atlas = self.atlasKey;
-            if self:IsDownOver() or self:IsOver() then
-                atlas = atlas .. '-hover';
-            elseif self:IsDown() then
-                atlas = atlas .. '-pressed';
-            end
-            self:GetNormalTexture():SetAtlas(atlas, TextureKitConstants.IgnoreAtlasSize);
+    return MenuResponse.Refresh;
+end
+
+--- @param selection string
+--- @return boolean
+function GraphFrame:IsAddonSelectionSelected(selection)
+    return NAP.db.graphAddonSelection == selection;
+end
+
+--- Top 5 and All exclude each other; unchecking the active one switches to the manual selection
+--- @param selection string
+function GraphFrame:ToggleAddonSelection(selection)
+    local db = NAP.db;
+    if db.graphAddonSelection ~= selection then
+        -- every addon pinned, e.g. after a legend click under All Addons: the pins would hide the change
+        local allPinned = false;
+        for addonName in pairs(self:GetAddonUsage()) do
+            allPinned = db.graphAddons[addonName] or false;
+            if not allPinned then break; end
         end
-        settings:OnLoad();
-        settings:HookScript('OnEnter', settings.OnEnter);
-        settings:HookScript('OnLeave', settings.OnLeave);
-        settings:HookScript('OnMouseDown', settings.OnMouseDown);
-        settings:HookScript('OnMouseUp', settings.OnMouseUp);
-        settings:HookScript('OnEnter', function()
-            GameTooltip:SetOwner(settings, 'ANCHOR_TOPRIGHT');
-            GameTooltip:SetText('Settings');
-            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('left', 18) .. ' to open settings');
-            GameTooltip:Show();
-        end);
-        settings:HookScript('OnLeave', function() GameTooltip:Hide(); end);
-
-        --- @param rootDescription RootMenuDescriptionProxy
-        settings:SetupMenu(function(_, rootDescription)
-            rootDescription:CreateTitle(INTERFACE_OPTIONS);
-            self:CreateCloseOnEscMenu(rootDescription, 'graphCloseOnEsc');
-
-            local budgetLine = rootDescription:CreateCheckbox('Show Budget Line', function() return self.db.graphShowBudgetLine; end, function()
-                self.db.graphShowBudgetLine = not self.db.graphShowBudgetLine;
-                graphFrame:DeferRedraw();
-
-                return MenuResponse.Refresh;
-            end);
-            budgetLine:SetTitleAndTextTooltip('Show Budget Line', 'Show the frame budget as a line in the CPU time graphs, and the FPS target in the Framerate graph.');
-
-            local slider = rootDescription:CreateCheckbox('Show FPS Target Slider', function() return self.db.graphShowFpsTargetSlider; end, function()
-                self.db.graphShowFpsTargetSlider = not self.db.graphShowFpsTargetSlider;
-                graphFrame.FpsTargetSlider:SetShown(self.db.graphShowFpsTargetSlider);
-                graphFrame:UpdateTableButtonPoint();
-
-                return MenuResponse.Refresh;
-            end);
-            slider:SetTitleAndTextTooltip('Show FPS Target Slider', 'Show the FPS target slider at the bottom of the window. You can also change the FPS target in the Frame Budget menu.');
-
-            local resetSize = rootDescription:CreateButton('Reset Size', function()
-                graphFrame:SetSize(DEFAULT_FRAME_WIDTH, DEFAULT_FRAME_HEIGHT);
-            end);
-            resetSize:SetTitleAndTextTooltip('Reset Size', 'Reset the window size to the default.');
-
-            rootDescription:CreateDivider();
-            rootDescription:CreateTitle('Shared Settings');
-            self:CreateSharedSettings(rootDescription);
-
-            rootDescription:CreateDivider();
-            rootDescription:CreateButton('Open Addon Profiler', function()
-                if not self.ProfilerFrame:IsShown() then
-                    self:ToggleFrame();
-                end
-            end);
-        end);
+        if allPinned then wipe(db.graphAddons); end
     end
+    db.graphAddonSelection = db.graphAddonSelection == selection and SELECTION_MANUAL or selection;
+    state.lastAutoRank = 0;
+    self:DeferRedraw();
 
-    local fpsTargetSlider = CreateFrame('Frame', nil, graphFrame, 'MinimalSliderWithSteppersTemplate');
-    graphFrame.FpsTargetSlider = fpsTargetSlider;
-    do
-        fpsTargetSlider:SetPoint('BOTTOMLEFT', 140, 3); -- right of the pause and refresh buttons, with room for the label
-        fpsTargetSlider:SetSize(200, 20); -- the template is 40 tall; this keeps it inside the bottom strip, below the plot
-        local formatters = {
-            [MinimalSliderWithSteppersMixin.Label.Left] = function() return 'FPS Target'; end,
-            [MinimalSliderWithSteppersMixin.Label.Right] = function(value)
-                return ('%d FPS (%.1f ms)'):format(value, 1000 / value);
-            end,
-        };
-        fpsTargetSlider:Init(self:GetFpsTarget(), self.FPS_TARGET_MIN, self.FPS_TARGET_MAX, self.FPS_TARGET_MAX - self.FPS_TARGET_MIN, formatters);
-        fpsTargetSlider:RegisterCallback(MinimalSliderWithSteppersMixin.Event.OnValueChanged, function(_, value)
-            self:SetFpsTarget(value);
-        end, graphFrame);
-        fpsTargetSlider.Slider:HookScript('OnEnter', function()
-            GameTooltip:SetOwner(fpsTargetSlider, 'ANCHOR_TOP');
-            GameTooltip:AddLine('FPS Target');
-            GameTooltip:AddLine('The FPS you\'re aiming for. The budget line, the row tooltips and the frame budget alerts compare CPU time with the time available per frame at this FPS.', 1, 1, 1, true);
-            GameTooltip_AddInstructionLine(GameTooltip, '/nap fps <number>');
-            GameTooltip:Show();
-        end);
-        fpsTargetSlider.Slider:HookScript('OnLeave', function()
-            GameTooltip:Hide();
-        end);
-        fpsTargetSlider:SetShown(self.db.graphShowFpsTargetSlider);
-    end
+    return MenuResponse.Refresh;
+end
 
-    local tableButton = CreateFrame('Button', nil, graphFrame, 'UIPanelButtonTemplate, UIButtonTemplate');
-    graphFrame.TableButton = tableButton;
-    do
-        tableButton:SetText('Table');
-        tableButton:SetScript('OnEnter', function()
-            GameTooltip:SetOwner(tableButton, 'ANCHOR_TOPLEFT', 0, 0);
-            GameTooltip:AddLine(HIGHLIGHT_FONT_COLOR:WrapTextInColorCode('Show the table'));
-            GameTooltip:AddLine('CPU time per addon, over the selected history range.', nil, nil, nil, true);
-            GameTooltip_AddInstructionLine(GameTooltip, '/nap');
-            GameTooltip:Show();
-        end);
-        tableButton:SetScript('OnLeave', function()
-            GameTooltip:Hide();
-        end);
-        tableButton.padding = 40;
-        DynamicResizeButton_Resize(tableButton);
-        tableButton:SetOnClickHandler(function()
-            self:ToggleFrame();
-        end);
+--- @param addonName string
+--- @return boolean
+function GraphFrame:IsAddonPinned(addonName)
+    return NAP.db.graphAddons[addonName] or false;
+end
 
-        graphFrame:UpdateTableButtonPoint();
-    end
+--- The addon checkboxes pin addons; pinned addons are shown next to Top 5, or on their own
+--- @param addonName string
+function GraphFrame:ToggleAddonPin(addonName)
+    NAP.db.graphAddons[addonName] = not NAP.db.graphAddons[addonName] or nil;
+    state.lastAutoRank = 0;
+    self:DeferRedraw();
 
-    local resizeButton = CreateFrame('Button', nil, graphFrame, 'PanelResizeButtonTemplate');
-    graphFrame.ResizeButton = resizeButton;
-    graphFrame:SetResizeBounds(MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
-    resizeButton:Init(graphFrame, MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
-    resizeButton:SetPoint('BOTTOMRIGHT', -4, 4);
-
-    --- @type NAP_LineGraph
-    local plot = Mixin(CreateFrame('Frame', 'NumyAddonProfilerGraphFrame_Plot', graphFrame.Inset), NAP.LineGraphMixin);
-    graphFrame.Plot = plot;
-    do
-        plot:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPLEFT', 6, -22);
-        plot:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
-        plot:OnLoad(GRID_COLOR);
-    end
-
-    local unitLabel = graphFrame.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
-    graphFrame.UnitLabel = unitLabel;
-    unitLabel:SetPoint('BOTTOMLEFT', plot, 'TOPLEFT', 0, 6);
-    unitLabel:SetJustifyH('LEFT');
-
-    local fpsUnitLabel = graphFrame.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
-    graphFrame.FpsUnitLabel = fpsUnitLabel;
-    fpsUnitLabel:SetPoint('BOTTOMRIGHT', plot, 'TOPRIGHT', 0, 6);
-    fpsUnitLabel:SetText('FPS');
-    fpsUnitLabel:Hide();
-
-    local messageText = graphFrame.Inset:CreateFontString(nil, 'OVERLAY', 'GameFontHighlightLarge');
-    graphFrame.MessageText = messageText;
-    do
-        messageText:SetPoint('CENTER', plot, 'CENTER', 0, 10);
-        messageText:SetWidth(400);
-        messageText:Hide();
-    end
-
-    local activeModeButton = CreateFrame('Button', nil, graphFrame.Inset, 'UIPanelButtonTemplate');
-    graphFrame.ActiveModeButton = activeModeButton;
-    do
-        activeModeButton:SetText('Switch to Active Mode');
-        activeModeButton:SetFrameLevel(plot:GetFrameLevel() + 15);
-        activeModeButton:SetWidth(180);
-        activeModeButton:SetPoint('TOP', messageText, 'BOTTOM', 0, -10);
-        activeModeButton:SetScript('OnClick', function()
-            self:SwitchMode(MODE_ACTIVE);
-        end);
-        activeModeButton:Hide();
-    end
-
-    graphFrame.xLabelPool = CreateFontStringPool(graphFrame.Inset, 'ARTWORK', 0, 'GameFontHighlightSmall');
-    graphFrame.fpsLabelPool = CreateFontStringPool(plot.TextFrame, 'OVERLAY', 0, 'GameFontDisableSmall');
-
-    local legend = CreateFrame('Frame', nil, graphFrame.Inset);
-    graphFrame.Legend = legend;
-    do
-        legend:SetPoint('TOPLEFT', plot, 'TOPRIGHT', 8, 0);
-        legend:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -4, 20);
-        local background = graphFrame.Inset:CreateTexture(nil, 'BACKGROUND', nil, -4); -- on the inset, so its border draws over it
-        background:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPRIGHT', -LEGEND_WIDTH + 8, 0);
-        background:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', 0, 0);
-        background:SetColorTexture(0.0275, 0.0275, 0.0275, 1);
-        local scrollBox = CreateFrame('Frame', nil, legend, 'WowScrollBoxList');
-        legend.ScrollBox = scrollBox;
-        local scrollBar = CreateFrame('EventFrame', nil, legend, 'MinimalScrollBar');
-        legend.ScrollBar = scrollBar;
-        scrollBar:SetPoint('TOPRIGHT', 0, 0);
-        scrollBar:SetPoint('BOTTOMRIGHT', 0, 0);
-        local view = CreateScrollBoxListLinearView();
-        view:SetElementExtent(LEGEND_ENTRY_HEIGHT);
-        view:SetElementInitializer('Button', function(button, entry)
-            graphFrame:InitLegendEntry(button, entry);
-        end);
-        ScrollUtil.InitScrollBoxListWithScrollBar(scrollBox, scrollBar, view);
-        local anchorsWithBar = {
-            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
-            CreateAnchor('BOTTOMRIGHT', scrollBar, 'BOTTOMLEFT', -2, 0),
-        };
-        local anchorsWithoutBar = {
-            CreateAnchor('TOPLEFT', legend, 'TOPLEFT', 0, 0),
-            CreateAnchor('BOTTOMRIGHT', legend, 'BOTTOMRIGHT', 0, 0),
-        };
-        ScrollUtil.AddManagedScrollBarVisibilityBehavior(scrollBox, scrollBar, anchorsWithBar, anchorsWithoutBar);
-    end
-
-    local hover = CreateFrame('Frame', nil, graphFrame.Inset);
-    graphFrame.Hover = hover;
-    do
-        hover:SetAllPoints(plot);
-        hover:SetFrameLevel(plot.TextFrame:GetFrameLevel() + 1);
-        hover:SetMouseMotionEnabled(true);
-        local cursorLine = hover:CreateTexture(nil, 'OVERLAY');
-        cursorLine:SetColorTexture(1, 1, 1, 0.35);
-        cursorLine:SetWidth(1);
-        cursorLine:Hide();
-        hover.CursorLine = cursorLine;
-        hover.hoveredBin = nil;
-        hover:SetScript('OnEnter', function()
-            hover:SetScript('OnUpdate', function() graphFrame:UpdateHover(); end);
-        end);
-        hover:SetScript('OnLeave', function()
-            hover:SetScript('OnUpdate', nil);
-            hover.hoveredBin = nil;
-            cursorLine:Hide();
-            if GameTooltip:IsOwned(hover) then GameTooltip:Hide(); end
-        end);
-    end
-
-    local typeDropdown = CreateFrame('DropdownButton', nil, graphFrame, 'WowStyle1DropdownTemplate');
-    graphFrame.TypeDropdown = typeDropdown;
-    do
-        typeDropdown:SetPoint('TOPLEFT', 16, -31);
-        typeDropdown:SetWidth(180);
-        typeDropdown:EnableMouseWheel(true);
-        --- @param rootDescription RootMenuDescriptionProxy
-        typeDropdown:SetSelectionText(function() return GRAPH_TYPES[self.db.graphType].title; end);
-        typeDropdown:SetupMenu(function(_, rootDescription)
-            rootDescription:CreateTitle('Graph');
-            local function isSelected(graphType) return self.db.graphType == graphType; end
-            local function setSelected(graphType)
-                self.db.graphType = graphType;
-                if GRAPH_TYPES[graphType].isCpuTime then
-                    self.db.graphCpuTimeType = graphType;
-                end
-                graphFrame:DeferRedraw();
-            end
-            local cpuTime = rootDescription:CreateRadio(
-                'CPU Time',
-                function() return GRAPH_TYPES[self.db.graphType].isCpuTime or false; end,
-                function() setSelected(GRAPH_TYPES[self.db.graphCpuTimeType] and self.db.graphCpuTimeType or GRAPH_TYPE_AVERAGE); end
-            );
-            cpuTime:SetTitleAndTextTooltip('CPU Time', 'CPU time per frame: the average, the peak, or both.');
-            cpuTime:SetSelectionIgnored(); -- its options are picked, also with the mouse wheel
-            cpuTime:SetShouldRespondIfSubmenu(true); -- clicking it closes the menu, like the other graphs
-            for _, graphType in ipairs(CPU_TIME_GRAPH_TYPES) do
-                local info = GRAPH_TYPES[graphType];
-                local radio = cpuTime:CreateRadio(info.option, isSelected, setSelected, graphType);
-                radio:SetTitleAndTextTooltip(info.title, info.tooltip);
-            end
-            for _, graphType in ipairs(GRAPH_TYPE_ORDER) do
-                local info = GRAPH_TYPES[graphType];
-                local radio = rootDescription:CreateRadio(info.title, isSelected, setSelected, graphType);
-                radio:SetTitleAndTextTooltip(info.title, info.tooltip);
-            end
-        end);
-    end
-
-    local rangeDropdown = CreateFrame('DropdownButton', nil, graphFrame, 'WowStyle1DropdownTemplate');
-    graphFrame.RangeDropdown = rangeDropdown;
-    do
-        rangeDropdown:SetPoint('LEFT', typeDropdown, 'RIGHT', 8, 0);
-        rangeDropdown:SetWidth(200);
-
-        -- like the main frame: each group keeps its own pick, and picking keeps the menu open
-        local function isGroupSelected(group) return state.rangeGroup == group; end
-        local function selectGroup(group)
-            state.rangeGroup = group;
-            graphFrame:ApplyRange();
-
-            return MenuResponse.Refresh;
-        end
-        local function isTimeRangeSelected(seconds) return self.db.graphTimeRange == seconds; end
-        local function selectTimeRange(seconds)
-            self.db.graphTimeRange = seconds;
-
-            return selectGroup(RANGE_GROUP_TIME);
-        end
-        --- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
-        local function isEncounterSelected(snapshot)
-            if not snapshot then return state.encounterPick == nil; end
-
-            return state.encounterPick == snapshot or (state.encounterPick == nil and snapshot == findSnapshot(self.encounterSnapshots, formatEncounter, nil));
-        end
-        --- @param snapshot NAP_Snapshot|false # false for "Last Encounter"
-        local function selectEncounter(snapshot)
-            state.encounterPick = snapshot or nil;
-
-            return selectGroup(RANGE_GROUP_ENCOUNTER);
-        end
-        --- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
-        local function isKeystoneSelected(snapshot)
-            if not snapshot then return state.keystonePick == nil; end
-
-            return state.keystonePick == snapshot or (state.keystonePick == nil and snapshot == findSnapshot(self.challengeModeSnapshots, formatKeystone, nil));
-        end
-        --- @param snapshot NAP_Snapshot|false # false for "Last Keystone Dungeon"
-        local function selectKeystone(snapshot)
-            state.keystonePick = snapshot or nil;
-
-            return selectGroup(RANGE_GROUP_KEYSTONE);
-        end
-
-        --- @param rootDescription RootMenuDescriptionProxy
-        rangeDropdown:SetupMenu(function(_, rootDescription)
-            rootDescription:CreateTitle('Range');
-            local timeRange = rootDescription:CreateRadio('Last X Seconds', isGroupSelected, selectGroup, RANGE_GROUP_TIME);
-            timeRange:SetTitleAndTextTooltip('Last X Seconds', 'Live graph of the most recent data. Only available in Active Mode.');
-            for _, seconds in ipairs(NAP.HISTORY_TIME_RANGES) do
-                timeRange:CreateRadio(SecondsToTime(seconds, false, true), isTimeRangeSelected, selectTimeRange, seconds);
-            end
-
-            local encounters = rootDescription:CreateRadio('Encounters', isGroupSelected, selectGroup, RANGE_GROUP_ENCOUNTER);
-            encounters:SetTitleAndTextTooltip('Encounters', 'Boss encounters recorded in Active Mode. Graphs are saved between sessions while Persist Encounter Snapshots is enabled.');
-            local hasEncounter = findSnapshot(self.encounterSnapshots, formatEncounter, nil) ~= nil;
-            if hasEncounter then
-                encounters:CreateRadio(LAST_ENCOUNTER, isEncounterSelected, selectEncounter, false);
-            end
-            for index, encounterData in ipairs_reverse(self.encounterSnapshots) do
-                if self:HasSnapshotGraph(encounterData.snapshot) then
-                    encounters:CreateRadio(formatEncounter(index, encounterData), isEncounterSelected, selectEncounter, encounterData.snapshot);
-                end
-            end
-            encounters:SetEnabled(hasEncounter);
-
-            local keystones = rootDescription:CreateRadio('Keystone Dungeons', isGroupSelected, selectGroup, RANGE_GROUP_KEYSTONE);
-            keystones:SetTitleAndTextTooltip('Keystone Dungeons', 'Keystone dungeons recorded in Active Mode. Graphs are saved between sessions while Persist Keystone Dungeon Snapshots is enabled.');
-            local hasKeystone = findSnapshot(self.challengeModeSnapshots, formatKeystone, nil) ~= nil;
-            if hasKeystone then
-                keystones:CreateRadio(LAST_KEYSTONE, isKeystoneSelected, selectKeystone, false);
-            end
-            for index, keyData in ipairs_reverse(self.challengeModeSnapshots) do
-                if self:HasSnapshotGraph(keyData.snapshot) then
-                    keystones:CreateRadio(formatKeystone(index, keyData), isKeystoneSelected, selectKeystone, keyData.snapshot);
-                end
-            end
-            keystones:SetEnabled(hasKeystone);
-
-            local combat = findLatestCombat();
-            local lastCombat = rootDescription:CreateRadio(formatLastCombat(combat), isGroupSelected, selectGroup, RANGE_GROUP_COMBAT);
-            lastCombat:SetEnabled(combat ~= nil);
-            lastCombat:SetTitleAndTextTooltip('Last Combat', 'Only available for fights recorded in Active Mode during this session.');
-        end);
-    end
-
-    local addonsDropdown = CreateFrame('DropdownButton', nil, graphFrame, 'WowStyle1DropdownTemplate');
-    graphFrame.AddonsDropdown = addonsDropdown;
-    do
-        addonsDropdown:SetPoint('LEFT', rangeDropdown, 'RIGHT', 8, 0);
-        addonsDropdown:SetWidth(160);
-        addonsDropdown:OverrideText('Addons');
-
-        local function isTotalSelected() return self.db.graphShowTotal; end
-        local function toggleTotal()
-            self.db.graphShowTotal = not self.db.graphShowTotal;
-            graphFrame:DeferRedraw();
-
-            return MenuResponse.Refresh;
-        end
-        local function isSelectionTotalSelected() return self.db.graphShowSelectionTotal; end
-        local function toggleSelectionTotal()
-            self.db.graphShowSelectionTotal = not self.db.graphShowSelectionTotal;
-            graphFrame:DeferRedraw();
-
-            return MenuResponse.Refresh;
-        end
-        local function isFramerateModeSelected(mode) return self.db.graphFramerateMode == mode; end
-        -- the two Framerate options exclude each other; unchecking the active one hides the framerate line
-        local function toggleFramerateMode(mode)
-            if self.db.graphFramerateMode == mode then
-                hideFramerate();
-            else
-                self.db.graphFramerateMode = mode;
-            end
-            graphFrame:DeferRedraw();
-
-            return MenuResponse.Refresh;
-        end
-        local function isSelectionSelected(selection) return self.db.graphAddonSelection == selection; end
-        -- Top 5 and All exclude each other; unchecking the active one switches to the manual selection
-        local function toggleSelection(selection)
-            if self.db.graphAddonSelection ~= selection then
-                -- every addon pinned, e.g. after a legend click under All Addons: the pins would hide the change
-                local allPinned = false;
-                for addonName in pairs(graphFrame:GetAddonUsage()) do
-                    allPinned = self.db.graphAddons[addonName] or false;
-                    if not allPinned then break; end
-                end
-                if allPinned then wipe(self.db.graphAddons); end
-            end
-            self.db.graphAddonSelection = self.db.graphAddonSelection == selection and SELECTION_MANUAL or selection;
-            state.lastAutoRank = 0;
-            graphFrame:DeferRedraw();
-
-            return MenuResponse.Refresh;
-        end
-        -- the addon checkboxes pin addons; pinned addons are shown next to Top 5, or on their own
-        local function isAddonSelected(addonName)
-            return self.db.graphAddons[addonName] or false;
-        end
-        local function toggleAddon(addonName)
-            self.db.graphAddons[addonName] = not self.db.graphAddons[addonName] or nil;
-            state.lastAutoRank = 0;
-            graphFrame:DeferRedraw();
-
-            return MenuResponse.Refresh;
-        end
-
-        --- @param rootDescription RootMenuDescriptionProxy
-        addonsDropdown:SetupMenu(function(_, rootDescription)
-            rootDescription:CreateTitle('Addons');
-            local total = rootDescription:CreateCheckbox(NAP:GetAddonTitle(TOTAL_KEY), isTotalSelected, toggleTotal);
-            total:SetTitleAndTextTooltip('Addon Total', 'All addons combined, without excluded addons. Not shown on the Share of Addon CPU graph.');
-            local selectionTotal = rootDescription:CreateCheckbox(NAP:GetAddonTitle(SELECTION_TOTAL_KEY), isSelectionTotalSelected, toggleSelectionTotal);
-            selectionTotal:SetTitleAndTextTooltip('Selection Total', 'The addons shown in the graph combined.');
-            local framerateMs = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (as ms)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_MS);
-            framerateMs:SetTitleAndTextTooltip('Framerate (as ms)', 'Show how long each frame took, on the same scale as the CPU time, with the matching FPS on the right. A higher line means a lower framerate; above the budget line, you\'re below your FPS target. On the Peak graph, this is the slowest frame. Not shown on the Share of Addon CPU graph.');
-            framerateMs:SetEnabled(self.db.graphType ~= GRAPH_TYPE_SHARE);
-            local framerateSeparate = rootDescription:CreateCheckbox(NORMAL_FONT_COLOR:WrapTextInColorCode('Framerate (separated)'), isFramerateModeSelected, toggleFramerateMode, FRAMERATE_MODE_SEPARATE);
-            framerateSeparate:SetTitleAndTextTooltip('Framerate (separated)', 'Show the frames per second, on its own scale on the right. A higher line means a higher framerate; it doesn\'t line up with the budget line. On the Peak graph, this is the lowest FPS. Not shown on the Share of Addon CPU graph.');
-            framerateSeparate:SetEnabled(self.db.graphType ~= GRAPH_TYPE_SHARE);
-            local top = rootDescription:CreateCheckbox(('Top %d'):format(AUTO_TOP_COUNT), isSelectionSelected, toggleSelection, SELECTION_TOP);
-            top:SetTitleAndTextTooltip(('Top %d'):format(AUTO_TOP_COUNT), ('Also show the %d addons that used the most CPU time in the shown range, next to the pinned addons.'):format(AUTO_TOP_COUNT));
-            local all = rootDescription:CreateCheckbox('All Addons', isSelectionSelected, toggleSelection, SELECTION_ALL);
-            all:SetTitleAndTextTooltip('All Addons', 'Show every addon that used CPU time in the shown range. Many lines make each redraw slower.');
-            rootDescription:CreateDivider();
-            rootDescription:CreateTitle('Pinned Addons');
-            local unpinAll = rootDescription:CreateButton('Unpin All', function()
-                wipe(self.db.graphAddons);
-                state.lastAutoRank = 0;
-                graphFrame:DeferRedraw();
-
-                return MenuResponse.Refresh;
-            end);
-            unpinAll:SetEnabled(function() return next(self.db.graphAddons) ~= nil; end);
-
-            local usage = graphFrame:GetAddonUsage();
-            local bins = graphFrame:GetBinsAndRange();
-            local addonNames = {};
-            for addonName in pairs(usage) do
-                t_insert(addonNames, addonName);
-            end
-            table.sort(addonNames, function(a, b)
-                if usage[a] ~= usage[b] then return usage[a] > usage[b]; end
-
-                return a < b;
-            end);
-            local shownAddons = state.rendered and state.rendered.addonKeys or {};
-            for _, addonName in ipairs(addonNames) do
-                local title = NAP:GetAddonTitle(addonName, bins and bins.titles);
-                local checkbox = rootDescription:CreateCheckbox(title, isAddonSelected, toggleAddon, addonName);
-                checkbox:SetTooltip(function(tooltip)
-                    GameTooltip_SetTitle(tooltip, title);
-                    GameTooltip_AddNormalLine(tooltip, 'Pin this addon, so it is always shown.');
-                    local maxSeries = graphFrame:GetMaxAddonLines();
-                    if #shownAddons >= maxSeries and not tContains(shownAddons, addonName) then
-                        GameTooltip_AddErrorLine(tooltip, MANY_LINES_WARNING:format(maxSeries));
-                    end
-                end);
-            end
-            rootDescription:SetScrollMode(400);
-        end);
-    end
-
-    graphFrame:SetScript('OnShow', function(frame)
-        frame:UpdateRangeText();
-        frame:Redraw(true); -- right away, rather than showing the lines of when it was hidden for a frame
-    end);
-    graphFrame:SetScript('OnHide', function()
-        state.rendered = nil;
-    end);
-    -- hooked: the resize button's Init wraps the OnSizeChanged script that existed at the time
-    graphFrame:HookScript('OnSizeChanged', function()
-        state.resizedAt = GetTime();
-    end);
-    graphFrame:SetScript('OnUpdate', graphFrame.OnUpdate);
-
-    local BlizzMoveAPI = _G.BlizzMoveAPI;
-    if BlizzMoveAPI then
-        BlizzMoveAPI:RegisterAddOnFrames({
-            [thisAddonName] = {
-                [graphFrame:GetName()] = {
-                    SubFrames = {
-                        [graphFrame:GetName() .. '.TitleBar'] = {},
-                    },
-                },
-            },
-        });
-    end
-
-    local NumyFunctionProfiler = _G.NumyFunctionProfiler;
-    if NumyFunctionProfiler then
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'Redraw');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateLiveBins');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAddonUsage');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAutoAddons');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateLegend');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateXLabels');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateHover');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'BuildSeries');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateFpsLabels');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetLegendEntries');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'LineGraph', graphFrame.Plot, 'Draw');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'LineGraph', graphFrame.Plot, 'AddPathBins');
-    end
+    return MenuResponse.Refresh;
 end
 
 --- Holds the live graph at pausedAt, or lets it move on again with nil
 --- @param pausedAt number?
-function graphFrame:SetPausedAt(pausedAt)
+function GraphFrame:SetPausedAt(pausedAt)
     state.pausedAt = pausedAt;
     state.pausedBuckets = pausedAt and CopyTable(NAP.snapshots.buckets, true) or nil;
     if state.live then -- carries on from the frames it has
@@ -948,11 +994,11 @@ function graphFrame:SetPausedAt(pausedAt)
 end
 
 --- @return number # the time the live graph ends at
-function graphFrame:GetNow()
+function GraphFrame:GetNow()
     return NAP.frozenAt or state.pausedAt or GetTime();
 end
 
-function graphFrame:UpdateTableButtonPoint()
+function GraphFrame:UpdateTableButtonPoint()
     self.TableButton:ClearAllPoints();
     if self.FpsTargetSlider:IsShown() then
         self.TableButton:SetPoint('LEFT', self.FpsTargetSlider, 'RIGHT', 135, 0);
@@ -963,7 +1009,7 @@ end
 
 --- @type NAP_GraphSeries[]?
 local sortedSeries; -- reused by the tooltip
-function graphFrame:UpdateHover()
+function GraphFrame:UpdateHover()
     local rendered = state.rendered;
     if not rendered then return; end
     local hover = self.Hover;
@@ -1058,16 +1104,16 @@ function graphFrame:UpdateHover()
 end
 
 --- @return table<string, number> # [addonName] = total CPU ms in the shown bins, for addons that are not excluded
-function graphFrame:GetAddonUsage()
-    return NAP:GetGraphAddonUsage(self:GetBinsAndRange());
+function GraphFrame:GetAddonUsage()
+    return Data:GetGraphAddonUsage(self:GetBinsAndRange());
 end
 
 --- @return NAP_GraphBins? bins
 --- @return number firstBin
 --- @return number lastBin
-function graphFrame:GetBinsAndRange()
+function GraphFrame:GetBinsAndRange()
     if state.range.type == RANGE_TYPE_SNAPSHOT then
-        local bins = NAP:GetSnapshotGraph(state.range.snapshot);
+        local bins = Data:GetSnapshotGraph(state.range.snapshot);
         if not bins or bins.isPending then return nil, 0, 0; end
 
         return bins, bins.firstBin or 0, bins.lastBin or 0;
@@ -1080,24 +1126,24 @@ function graphFrame:GetBinsAndRange()
 end
 
 --- Shows the range picked in the range dropdown; "Last Encounter", "Last Keystone Dungeon" and "Last Combat" move on to newer fights.
-function graphFrame:ApplyRange()
+function GraphFrame:ApplyRange()
     local range;
     if state.rangeGroup == RANGE_GROUP_ENCOUNTER or state.rangeGroup == RANGE_GROUP_KEYSTONE then
         local isEncounter = state.rangeGroup == RANGE_GROUP_ENCOUNTER;
         local collection = isEncounter and NAP.encounterSnapshots or NAP.challengeModeSnapshots;
-        local format = isEncounter and formatEncounter or formatKeystone;
+        local format = isEncounter and self.FormatEncounter or self.FormatKeystone;
         local pick = isEncounter and state.encounterPick or state.keystonePick;
         local snapshot, label;
         if pick then
-            snapshot, label = findSnapshot(collection, format, pick);
+            snapshot, label = self:FindSnapshot(collection, format, pick);
         end
         if not snapshot then
-            snapshot, label = findSnapshot(collection, format, nil), isEncounter and LAST_ENCOUNTER or LAST_KEYSTONE;
+            snapshot, label = self:FindSnapshot(collection, format, nil), isEncounter and LAST_ENCOUNTER or LAST_KEYSTONE;
         end
         range = { type = RANGE_TYPE_SNAPSHOT, snapshot = snapshot, snapshotLabel = label };
     elseif state.rangeGroup == RANGE_GROUP_COMBAT then
-        local combat = findLatestCombat();
-        range = { type = RANGE_TYPE_SNAPSHOT, snapshot = combat, snapshotLabel = formatLastCombat(combat) };
+        local combat = self:FindLatestCombat();
+        range = { type = RANGE_TYPE_SNAPSHOT, snapshot = combat, snapshotLabel = self:FormatLastCombat(combat) };
     else
         range = { type = RANGE_TYPE_TIME, timeRange = NAP.db.graphTimeRange };
     end
@@ -1109,7 +1155,7 @@ function graphFrame:ApplyRange()
     end
 end
 
-function graphFrame:UpdateRangeText()
+function GraphFrame:UpdateRangeText()
     if state.range.type == RANGE_TYPE_TIME then
         self.RangeDropdown:OverrideText(SecondsToTime(state.range.timeRange, false, true));
     else
@@ -1117,7 +1163,7 @@ function graphFrame:UpdateRangeText()
     end
 end
 
-function graphFrame:Invalidate()
+function GraphFrame:Invalidate()
     state.live = nil;
     state.yMax = nil;
     state.lastAutoRank = 0;
@@ -1126,10 +1172,10 @@ end
 
 --- Builds the live bins from scratch, or adds the frames since the last update.
 --- @return boolean isComplete # false while a rebuild is still catching up
-function graphFrame:UpdateLiveBins()
+function GraphFrame:UpdateLiveBins()
     local isComplete;
     local buckets = state.pausedBuckets or NAP.snapshots.buckets;
-    state.live, isComplete = NAP:UpdateGraphLiveBins(state.live, buckets, state.range.timeRange, self:GetNow(), state.liveSelection);
+    state.live, isComplete = Data:UpdateGraphLiveBins(state.live, buckets, state.range.timeRange, self:GetNow(), state.liveSelection);
 
     return isComplete;
 end
@@ -1138,7 +1184,7 @@ end
 --- @param now number
 --- @param force boolean
 --- @return string[]
-function graphFrame:GetAutoAddons(usage, now, force)
+function GraphFrame:GetAutoAddons(usage, now, force)
     if not force and now - state.lastAutoRank < AUTO_RERANK_INTERVAL and state.autoAddons[1] then
         return state.autoAddons;
     end
@@ -1182,17 +1228,17 @@ function graphFrame:GetAutoAddons(usage, now, force)
 end
 
 --- @return number # the shown addons above which more make each redraw slower
-function graphFrame:GetMaxAddonLines()
+function GraphFrame:GetMaxAddonLines()
     return MAX_SERIES * (NAP.db.graphType == GRAPH_TYPE_COMBINED and 0.5 or 1);
 end
 
-function graphFrame:DeferRedraw()
+function GraphFrame:DeferRedraw()
     state.isGraphDirty = true;
 end
 
 --- DeferRedraw should generally be used instead
 --- @param force boolean? # redraw even if no new bin completed
-function graphFrame:Redraw(force)
+function GraphFrame:Redraw(force)
     if not self:IsShown() then return; end
     state.lastRedraw = GetTime(); -- also throttles the early returns below
     state.isGraphDirty = false;
@@ -1304,9 +1350,9 @@ function graphFrame:Redraw(force)
             t_insert(keys, FRAME_TIME_SERIES_KEY); -- last, so it's drawn behind the addons
         end
     end
-    local colors = assignColors(keys);
+    local colors = self:AssignColors(keys);
 
-    local totalSums, totalPeaks, isTotalEstimated = NAP:GetGraphAddonTotal(bins, firstBin - 1, lastBin); -- the plot's line starts a bin early
+    local totalSums, totalPeaks, isTotalEstimated = Data:GetGraphAddonTotal(bins, firstBin - 1, lastBin); -- the plot's line starts a bin early
 
     -- a live graph that only moved on keeps the values and lines it has, and adds the new bins; any other change starts over.
     -- The lines follow the addons' CPU time, so their order changes often; that doesn't change the lines themselves
@@ -1354,7 +1400,7 @@ function graphFrame:Redraw(force)
         end
     end
 
-    local yMax, yGrid = niceAxis(math_max(typeInfo.minYMax, maxValue * 1.1));
+    local yMax, yGrid = self:NiceAxis(math_max(typeInfo.minYMax, maxValue * 1.1));
     if graphType == GRAPH_TYPE_SHARE and yMax > 100 then
         yMax, yGrid = 100, 20;
     end
@@ -1362,7 +1408,7 @@ function graphFrame:Redraw(force)
     local fpsStep; -- plain FPS: FPS per gridline, so the FPS scale shares the ms gridlines
     if not isFramerateCoupled and tContains(keys, FRAME_TIME_SERIES_KEY) then
         local gridCount = math_floor(yMax / yGrid + 0.5);
-        fpsStep = math_ceil(niceAxis(math_max(10, maxFps * 1.1) / gridCount)); -- whole FPS labels
+        fpsStep = math_ceil(self:NiceAxis(math_max(10, maxFps * 1.1) / gridCount)); -- whole FPS labels
         series[#series].scale = yMax / (fpsStep * gridCount);
     end
 
@@ -1376,7 +1422,7 @@ function graphFrame:Redraw(force)
     else
         xMin, xMax = 0, (lastBin + 1) * binSeconds;
         timeText = function(bin)
-            return formatAxisTime(bin * binSeconds, true) .. ' - ' .. formatAxisTime((bin + 1) * binSeconds, true);
+            return self:FormatAxisTime(bin * binSeconds, true) .. ' - ' .. self:FormatAxisTime((bin + 1) * binSeconds, true);
         end;
     end
 
@@ -1455,13 +1501,20 @@ end
 --- @param toBin number
 --- @param first table<number, number>
 --- @param second table<number, number>? # nil when there's only one
-function graphFrame:DropBins(fromBin, toBin, first, second)
+function GraphFrame:DropBins(fromBin, toBin, first, second)
     for bin = fromBin, toBin do
         first[bin] = nil;
         if second then
             second[bin] = nil;
         end
     end
+end
+
+--- @param bins NAP_GraphBins
+--- @param selectionKey string
+--- @return boolean # the peaks of this selection are added up frame by frame
+function GraphFrame:IsSelectionTotalExact(bins, selectionKey)
+    return bins.selectionKey == selectionKey and not bins.selectionPending;
 end
 
 --- The Selection Total: the shown addons added up; their peaks only add up to an upper bound, until they're added up frame by frame
@@ -1479,7 +1532,7 @@ end
 --- @return table<number, number> peaks # the exact peaks once they're added up, otherwise estimatePeaks
 --- @return string? note # why the peaks are an upper bound for now
 --- @return boolean peaksAreEstimate
-function graphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous)
+function GraphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous)
     local selectionSums = previous and previous.selectionSums or {};
     local estimatePeaks = previous and previous.selectionEstimatePeaks or {};
     local fromBin = previous and previous.lastBin + 1 or firstBin - 1;
@@ -1499,13 +1552,12 @@ function graphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalP
             estimatePeaks[bin] = isTotalEstimated and peak or math_min(peak, totalPeaks[bin] or peak);
         end
     end
-    local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
-    local function isExact() return bins.selectionKey == selectionKey and not bins.selectionPending; end
+    local selectionKey = Data:GetGraphSelectionKey(addonKeys);
     local selectionNote;
-    if showsPeaks and not isExact() then
+    if showsPeaks and not self:IsSelectionTotalExact(bins, selectionKey) then
         selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
     end
-    if isExact() then
+    if self:IsSelectionTotalExact(bins, selectionKey) then
         return selectionSums, estimatePeaks, bins.peak[SELECTION_TOTAL_KEY] or {}, nil, false;
     end
 
@@ -1528,7 +1580,7 @@ end
 --- @return number maxFps # the highest plain FPS, which has its own scale
 --- @return table<number, number> binMax # bin -> the highest value on the Y axis in it, kept for the next live redraw
 --- @return table<number, number> binMaxFps # bin -> the highest plain FPS in it
-function graphFrame:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous)
+function GraphFrame:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous)
     local graphType = NAP.db.graphType;
     local isCombined = graphType == GRAPH_TYPE_COMBINED;
     local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
@@ -1641,10 +1693,10 @@ end
 --- @param selectionKey string
 --- @param isLive boolean
 --- @return string note # why the peaks are an upper bound for now
-function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
+function GraphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     if isLive then
         -- the live bins are rebuilt with the new selection on the next redraw
-        if not state.liveSelection or NAP:GetGraphSelectionKey(state.liveSelection) ~= selectionKey then
+        if not state.liveSelection or Data:GetGraphSelectionKey(state.liveSelection) ~= selectionKey then
             state.liveSelection = CopyTable(addonKeys, true);
             state.isSelectionRebuild = true;
             self:DeferRedraw(); -- after this redraw, on the next frame; also while paused
@@ -1654,7 +1706,7 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     end
     local snapshot = state.range.snapshot;
     if snapshot and bins.selectionKey ~= selectionKey and not bins.selectionUnavailable then
-        local started = NAP:BuildGraphSelection(snapshot, bins, CopyTable(addonKeys, true), function()
+        local started = Data:BuildGraphSelection(snapshot, bins, CopyTable(addonKeys, true), function()
             if state.rendered and state.rendered.bins == bins then
                 self:DeferRedraw();
             end
@@ -1667,6 +1719,17 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     return bins.selectionUnavailable and SELECTION_ESTIMATE_NOTE or SELECTION_PENDING_NOTE;
 end
 
+--- @param entries NAP_GraphLegendEntry[]
+--- @param key string
+--- @param title string
+--- @param color number[]?
+--- @param isShown boolean # for the totals, framerate and budget: whether the setting is on
+--- @param isAddon boolean
+--- @param warning string?
+function GraphFrame:AddLegendEntry(entries, key, title, color, isShown, isAddon, warning)
+    t_insert(entries, { key = key, title = title, color = color, isShown = isShown, isAddon = isAddon, warning = warning });
+end
+
 --- Every line that can be shown: the totals, the framerate and the budget line, then the shown addons, then every other addon with data.
 --- @param series NAP_GraphSeries[]
 --- @param addonKeys string[]
@@ -1676,39 +1739,35 @@ end
 --- @return NAP_GraphLegendEntry[]
 --- @param hasSelectionTotal boolean # false when every addon is shown, or none
 --- @param titles table<string, string>? # the titles kept with a snapshot graph
-function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, titles)
+function GraphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, titles)
     local graphType = NAP.db.graphType;
     local colorOf = {};
     for _, entry in ipairs(series) do
         colorOf[entry.key] = entry.color;
     end
     local entries = {};
-    --- @param isShown boolean # for the totals, framerate and budget: whether the setting is on
-    local function addEntry(key, title, color, isShown, isAddon, warning)
-        t_insert(entries, { key = key, title = title, color = color, isShown = isShown, isAddon = isAddon, warning = warning });
-    end
     if graphType == GRAPH_TYPE_FPS then
-        addEntry(FPS_SERIES_KEY, NAP:GetAddonTitle(FPS_SERIES_KEY), TOTAL_COLOR, true, false);
+        self:AddLegendEntry(entries, FPS_SERIES_KEY, NAP:GetAddonTitle(FPS_SERIES_KEY), TOTAL_COLOR, true, false);
     else
         if graphType ~= GRAPH_TYPE_SHARE then
-            addEntry(TOTAL_KEY, NAP:GetAddonTitle(TOTAL_KEY), TOTAL_COLOR, NAP.db.graphShowTotal, false);
+            self:AddLegendEntry(entries, TOTAL_KEY, NAP:GetAddonTitle(TOTAL_KEY), TOTAL_COLOR, NAP.db.graphShowTotal, false);
         end
         if hasSelectionTotal then
-            addEntry(SELECTION_TOTAL_KEY, NAP:GetAddonTitle(SELECTION_TOTAL_KEY), SELECTION_TOTAL_COLOR, NAP.db.graphShowSelectionTotal, false, selectionNote);
+            self:AddLegendEntry(entries, SELECTION_TOTAL_KEY, NAP:GetAddonTitle(SELECTION_TOTAL_KEY), SELECTION_TOTAL_COLOR, NAP.db.graphShowSelectionTotal, false, selectionNote);
         end
         if graphType ~= GRAPH_TYPE_SHARE then
-            addEntry(FRAME_TIME_SERIES_KEY, NAP:GetAddonTitle(FRAME_TIME_SERIES_KEY), FRAME_TIME_COLOR, NAP.db.graphFramerateMode ~= nil, false);
+            self:AddLegendEntry(entries, FRAME_TIME_SERIES_KEY, NAP:GetAddonTitle(FRAME_TIME_SERIES_KEY), FRAME_TIME_COLOR, NAP.db.graphFramerateMode ~= nil, false);
         end
     end
     if budgetTitle then
-        addEntry(BUDGET_SERIES_KEY, budgetTitle, BUDGET_COLOR, NAP.db.graphShowBudgetLine, false);
+        self:AddLegendEntry(entries, BUDGET_SERIES_KEY, budgetTitle, BUDGET_COLOR, NAP.db.graphShowBudgetLine, false);
     end
     if graphType == GRAPH_TYPE_FPS then return entries; end
 
     local isShownAddon = {};
     for _, addonName in ipairs(addonKeys) do
         isShownAddon[addonName] = true;
-        addEntry(addonName, NAP:GetAddonTitle(addonName, titles), colorOf[addonName], true, true);
+        self:AddLegendEntry(entries, addonName, NAP:GetAddonTitle(addonName, titles), colorOf[addonName], true, true);
     end
     local others = {};
     for addonName in pairs(usage) do
@@ -1722,7 +1781,7 @@ function graphFrame:GetLegendEntries(series, addonKeys, usage, budgetTitle, sele
         return a < b;
     end);
     for _, addonName in ipairs(others) do
-        addEntry(addonName, NAP:GetAddonTitle(addonName, titles), nil, false, true);
+        self:AddLegendEntry(entries, addonName, NAP:GetAddonTitle(addonName, titles), nil, false, true);
     end
 
     return entries;
@@ -1731,7 +1790,7 @@ end
 --- The FPS scale on the right of the CPU time graphs, matching the framerate line: 1000 / ms
 --- @param show boolean
 --- @param fpsStep number? # plain FPS per gridline; nil when the framerate is shown as ms per frame
-function graphFrame:UpdateFpsLabels(show, fpsStep)
+function GraphFrame:UpdateFpsLabels(show, fpsStep)
     self.fpsLabelPool:ReleaseAll();
     self.FpsUnitLabel:SetShown(show);
     if not show then return; end
@@ -1751,13 +1810,13 @@ end
 --- @param xMax number
 --- @param xGrid number
 --- @param useMinutes boolean
-function graphFrame:UpdateXLabels(xMin, xMax, xGrid, useMinutes)
+function GraphFrame:UpdateXLabels(xMin, xMax, xGrid, useMinutes)
     self.xLabelPool:ReleaseAll();
     local plotWidth = self.Plot:GetWidth();
     for gridIndex = math_ceil(xMin / xGrid), math_floor(xMax / xGrid) do
         local x = gridIndex * xGrid;
         local label = self.xLabelPool:Acquire();
-        label:SetText(formatAxisTime(x, useMinutes));
+        label:SetText(self:FormatAxisTime(x, useMinutes));
         label:ClearAllPoints();
         local halfWidth = label:GetStringWidth() / 2; -- keeps the edge labels inside the plot
         local offset = Clamp(plotWidth * (x - xMin) / (xMax - xMin), halfWidth, math_max(halfWidth, plotWidth - halfWidth));
@@ -1767,7 +1826,7 @@ function graphFrame:UpdateXLabels(xMin, xMax, xGrid, useMinutes)
 end
 
 --- @param entries NAP_GraphLegendEntry[]
-function graphFrame:UpdateLegend(entries)
+function GraphFrame:UpdateLegend(entries)
     state.legendEntries = entries;
     local order = state.legendOrder;
     state.isLegendHeld = order ~= nil and self.Legend:IsMouseOver();
@@ -1821,7 +1880,7 @@ end
 
 --- @param button Button
 --- @param entry NAP_GraphLegendEntry
-function graphFrame:InitLegendEntry(button, entry)
+function GraphFrame:InitLegendEntry(button, entry)
     if not button.Swatch then
         button:RegisterForClicks('LeftButtonUp', 'RightButtonUp');
         local swatch = button:CreateTexture(nil, 'ARTWORK');
@@ -1848,12 +1907,12 @@ function graphFrame:InitLegendEntry(button, entry)
         button.Text:SetText(entry.warning and (entry.title .. ' ' .. WARNING_MARKUP) or entry.title);
     else
         button.Swatch:SetColorTexture(0.5, 0.5, 0.5, 0.3);
-        button.Text:SetText(DISABLED_FONT_COLOR:WrapTextInColorCode(stripColors(entry.title)));
+        button.Text:SetText(DISABLED_FONT_COLOR:WrapTextInColorCode(self:StripColors(entry.title)));
     end
 end
 
 --- @param button Button
-function graphFrame:OnLegendEntryEnter(button)
+function GraphFrame:OnLegendEntryEnter(button)
     local entry = button.entry;
     self.Plot:SetHighlight(entry.key);
 
@@ -1880,14 +1939,14 @@ function graphFrame:OnLegendEntryEnter(button)
     GameTooltip:Show();
 end
 
-function graphFrame:OnLegendEntryLeave()
+function GraphFrame:OnLegendEntryLeave()
     self.Plot:SetHighlight(nil);
     GameTooltip:Hide();
 end
 
 --- @param button Button
 --- @param mouseButton string
-function graphFrame:OnLegendEntryClick(button, mouseButton)
+function GraphFrame:OnLegendEntryClick(button, mouseButton)
     local entry = button.entry;
     if mouseButton == 'RightButton' then
         if not self:HasLegendMenu(entry.key) then return; end
@@ -1902,7 +1961,7 @@ end
 
 --- Shows or hides a line. For an addon, this pins or unpins it, and turns the automatic selection off: the addons shown at that moment stay, as pins.
 --- @param key string
-function graphFrame:ToggleLine(key)
+function GraphFrame:ToggleLine(key)
     local db = NAP.db;
     if TOTAL_KEY == key then
         db.graphShowTotal = not db.graphShowTotal;
@@ -1910,7 +1969,7 @@ function graphFrame:ToggleLine(key)
         db.graphShowSelectionTotal = not db.graphShowSelectionTotal;
     elseif FRAME_TIME_SERIES_KEY == key then
         if db.graphFramerateMode then
-            hideFramerate();
+            self:HideFramerate();
         else
             db.graphFramerateMode = state.lastFramerateMode;
         end
@@ -1933,18 +1992,18 @@ end
 
 --- @param key string
 --- @return boolean
-function graphFrame:HasLegendMenu(key)
+function GraphFrame:HasLegendMenu(key)
     return FPS_SERIES_KEY ~= key;
 end
 
 --- @param rootDescription RootMenuDescriptionProxy
 --- @param key string
 --- @param title string
-function graphFrame:CreateLegendMenu(rootDescription, key, title)
+function GraphFrame:CreateLegendMenu(rootDescription, key, title)
     rootDescription:CreateTitle(title);
     if FRAME_TIME_SERIES_KEY == key then
         rootDescription:CreateButton('Hide Framerate', function()
-            hideFramerate();
+            self:HideFramerate();
             self:DeferRedraw();
         end);
 
@@ -1998,14 +2057,14 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
 
     local excludeText = 'Exclude from list and totals';
     local exclude = rootDescription:CreateButton(excludeText, function()
-        NAP:SetAddonExcluded(key, true);
+        Data:SetAddonExcluded(key, true);
     end);
     exclude:SetTitleAndTextTooltip(excludeText, 'Hide this addon from the profiler list and the graph, and leave it out of the Addon Total. You can include it again from the settings menu.');
 end
 
 --- @param text string
 --- @param showActiveModeButton boolean
-function graphFrame:ShowMessage(text, showActiveModeButton)
+function GraphFrame:ShowMessage(text, showActiveModeButton)
     state.rendered = nil;
     self.UnitLabel:SetText('');
     state.lastRenderedBin = nil;
@@ -2020,19 +2079,23 @@ function graphFrame:ShowMessage(text, showActiveModeButton)
     self.ActiveModeButton:SetShown(showActiveModeButton);
 end
 
-function graphFrame:HideMessage()
+function GraphFrame:HideMessage()
     self.Plot:Show();
     self.MessageText:Hide();
     self.ActiveModeButton:Hide();
 end
 
-function graphFrame:OnFpsTargetChanged()
+function GraphFrame:OnFpsTargetChanged()
+    if not state.isInitialized then return; end
+
     self.FpsTargetSlider:SetValue(NAP:GetFpsTarget());
     self:DeferRedraw(); -- only the budget line changes
 end
 
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
-function graphFrame:OnSnapshotGraphReady(snapshot)
+function GraphFrame:OnSnapshotGraphReady(snapshot)
+    if not state.isInitialized then return; end
+
     if state.range.snapshot == snapshot then
         self:DeferRedraw();
     elseif state.rangeGroup ~= RANGE_GROUP_TIME then
@@ -2040,7 +2103,7 @@ function graphFrame:OnSnapshotGraphReady(snapshot)
     end
 end
 
-function graphFrame:OnUpdate()
+function GraphFrame:OnUpdate()
     local now = GetTime();
     if state.lastRedraw == now then return; end -- at most once per frame; what's asked for since waits for the next one
     local isResized = state.resizedAt and (now - state.resizedAt >= RESIZE_REDRAW_DELAY);

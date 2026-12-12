@@ -23,9 +23,19 @@ local RESIZE_REDRAW_DELAY = 0.1;
 local LEGEND_WIDTH = 190;
 local LEGEND_ENTRY_HEIGHT = 18;
 local DEFAULT_FRAME_WIDTH = 760;
-local DEFAULT_FRAME_HEIGHT = 420;
+local DEFAULT_FRAME_HEIGHT = 450;
 local MIN_FRAME_WIDTH = 620; -- the dropdown row and the close button
-local MIN_FRAME_HEIGHT = 340; -- a legend of MAX_SERIES entries without scrolling
+local MIN_FRAME_HEIGHT = 370; -- a legend of MAX_SERIES entries without scrolling
+local TIMELINE_HEIGHT = 24;
+local PLOT_BOTTOM = 20 + TIMELINE_HEIGHT + 6; -- above the x labels, the timeline and a margin
+local TIMELINE_TRACK_INSET = 2; -- the track is a little shorter than the handles
+local OVERVIEW_INSET = 4;
+local OVERVIEW_POINT_SPACING = 3; -- px per point of the overview line
+local OVERVIEW_COLOR = { 0.6, 0.6, 0.6, 0.7 };
+local TIMELINE_APPLY_INTERVAL = 0.1; -- seconds between redraws while dragging on the timeline
+local TIMELINE_DRAG_START = 'start';
+local TIMELINE_DRAG_END = 'end';
+local TIMELINE_DRAG_PAN = 'pan';
 
 local GRAPH_TYPE_AVERAGE = 'average';
 local GRAPH_TYPE_PEAK = 'peak';
@@ -129,6 +139,8 @@ local Y_AXIS_STEPS = {
     { 6, 1 },
     { 8, 2 },
 };
+local MIN_ZOOM_BINS = 4;
+local MIN_ZOOM_DRAG_WIDTH = 4; -- px; a narrower drag is a click
 
 --- @class NAP_GraphFrame: Frame, ButtonFrameTemplate
 local GraphFrame = CreateFrame('Frame', 'NumyAddonProfilerGraphFrame', UIParent, 'ButtonFrameTemplate');
@@ -162,6 +174,13 @@ local state = {
     pausedAt = nil,
     --- @type NAP_Bucket[]? # the frames when it was paused; kept while paused, so purging or resetting doesn't take them away
     pausedBuckets = nil,
+    --- @type { startTime: number, endTime: number }? # the zoomed part of the range, in GetTime() of whole bins; nil for the whole range
+    zoom = nil,
+    appliedRangeGroup = RANGE_GROUP_TIME, -- the range group of the last ApplyRange
+    --- @type number? # cursor offset from the left of the plot where a zoom drag started
+    dragStart = nil,
+    --- @type NAP_GraphTimelineDrag?
+    timelineDrag = nil,
     --- @type NAP_GraphRendered?
     rendered = nil,
     --- @type string[]?
@@ -238,8 +257,12 @@ function GraphFrame:Init()
         playButton:SetScript('OnMouseDown', function() playIcon:SetPoint('CENTER', -2, -2); end);
         playButton:SetScript('OnMouseUp', function() playIcon:SetPoint('CENTER', 0, 0); end);
         playButton:SetScript('OnClick', function()
-            self:SetPausedAt(not state.pausedAt and GetTime() or nil);
-            self:DeferRedraw();
+            if state.pausedAt then
+                self:Resume();
+            else
+                self:Pause(GetTime());
+                self:DeferRedraw();
+            end
             if GameTooltip:IsOwned(playButton) then
                 playButton:GetScript('OnEnter')(playButton);
             end
@@ -271,7 +294,7 @@ function GraphFrame:Init()
             if refreshButton:IsEnabled() then refreshIcon:SetPoint('CENTER', -1, -1); end
         end);
         refreshButton:SetScript('OnClick', function()
-            self:SetPausedAt(GetTime());
+            self:Pause(GetTime());
             self:DeferRedraw();
         end);
         playButton:UpdateIcon();
@@ -410,7 +433,7 @@ function GraphFrame:Init()
     self.Plot = plot;
     do
         plot:SetPoint('TOPLEFT', self.Inset, 'TOPLEFT', 6, -22);
-        plot:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
+        plot:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, PLOT_BOTTOM);
         plot:OnLoad(GRID_COLOR);
     end
 
@@ -453,7 +476,7 @@ function GraphFrame:Init()
     self.Legend = legend;
     do
         legend:SetPoint('TOPLEFT', plot, 'TOPRIGHT', 8, 0);
-        legend:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -4, 20);
+        legend:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', -4, PLOT_BOTTOM);
         local background = self.Inset:CreateTexture(nil, 'BACKGROUND', nil, -4); -- on the inset, so its border draws over it
         background:SetPoint('TOPLEFT', self.Inset, 'TOPRIGHT', -LEGEND_WIDTH + 8, 0);
         background:SetPoint('BOTTOMRIGHT', self.Inset, 'BOTTOMRIGHT', 0, 0);
@@ -487,12 +510,17 @@ function GraphFrame:Init()
         hover:SetAllPoints(plot);
         hover:SetFrameLevel(plot.TextFrame:GetFrameLevel() + 1);
         hover:SetMouseMotionEnabled(true);
+        hover:SetMouseClickEnabled(true);
         local cursorLine = hover:CreateTexture(nil, 'OVERLAY');
         cursorLine:SetColorTexture(1, 1, 1, 0.35);
         cursorLine:SetWidth(1);
         cursorLine:Hide();
         hover.CursorLine = cursorLine;
         hover.hoveredBin = nil;
+        local dragHighlight = hover:CreateTexture(nil, 'OVERLAY');
+        dragHighlight:SetColorTexture(1, 1, 1, 0.15);
+        dragHighlight:Hide();
+        hover.DragHighlight = dragHighlight;
         hover:SetScript('OnEnter', function()
             hover:SetScript('OnUpdate', function() self:UpdateHover(); end);
         end);
@@ -502,6 +530,113 @@ function GraphFrame:Init()
             cursorLine:Hide();
             if GameTooltip:IsOwned(hover) then GameTooltip:Hide(); end
         end);
+        -- the frame that got the mouse down also gets the mouse up, wherever the cursor is
+        hover:SetScript('OnMouseDown', function(_, mouseButton)
+            if mouseButton == 'LeftButton' then self:StartZoomDrag(); end
+        end);
+        hover:SetScript('OnMouseUp', function(_, mouseButton)
+            if mouseButton == 'LeftButton' then
+                self:FinishZoomDrag();
+            elseif mouseButton == 'RightButton' then
+                self:OnRightClick();
+            end
+        end);
+        hover:SetScript('OnHide', function() self:CancelZoomDrag(); end);
+    end
+
+    local timeline = CreateFrame('Frame', nil, self.Inset);
+    self.Timeline = timeline;
+    do
+        timeline:SetPoint('TOPLEFT', plot, 'BOTTOMLEFT', 0, -20); -- below the x labels
+        timeline:SetPoint('TOPRIGHT', plot, 'BOTTOMRIGHT', 0, -20);
+        timeline:SetHeight(TIMELINE_HEIGHT);
+        timeline:EnableMouse(true);
+        local onMouseUp = GenerateClosure(self.OnTimelineMouseUp, self);
+        timeline:SetScript('OnMouseUp', onMouseUp);
+
+        -- the track of MinimalSliderTemplate, stretched to the timeline
+        local trackHeight = TIMELINE_HEIGHT - 2 * TIMELINE_TRACK_INSET;
+        local trackLeft = timeline:CreateTexture(nil, 'BACKGROUND');
+        trackLeft:SetAtlas('Minimal_SliderBar_Left', true);
+        trackLeft:SetHeight(trackHeight);
+        trackLeft:SetPoint('LEFT');
+        local trackRight = timeline:CreateTexture(nil, 'BACKGROUND');
+        trackRight:SetAtlas('Minimal_SliderBar_Right', true);
+        trackRight:SetHeight(trackHeight);
+        trackRight:SetPoint('RIGHT');
+        local trackMiddle = timeline:CreateTexture(nil, 'BACKGROUND');
+        trackMiddle:SetAtlas('_Minimal_SliderBar_Middle');
+        trackMiddle:SetPoint('TOPLEFT', trackLeft, 'TOPRIGHT');
+        trackMiddle:SetPoint('BOTTOMRIGHT', trackRight, 'BOTTOMLEFT');
+
+        --- @type NAP_LineGraph
+        local overview = Mixin(CreateFrame('Frame', 'NumyAddonProfilerGraphFrame_Overview', timeline), NAP.LineGraphMixin);
+        timeline.Overview = overview;
+        overview:SetPoint('TOPLEFT', 0, -OVERVIEW_INSET);
+        overview:SetPoint('BOTTOMRIGHT', 0, OVERVIEW_INSET);
+        overview:SetFrameLevel(timeline:GetFrameLevel() + 1);
+        overview:OnLoad(nil);
+
+        -- the zoomed part; it's highlighted, and the rest dimmed
+        local selection = CreateFrame('Frame', nil, timeline);
+        timeline.Selection = selection;
+        selection:SetFrameLevel(timeline.Overview.TextFrame:GetFrameLevel() + 1); -- above the overview's lines
+        selection:EnableMouse(true);
+        selection:SetScript('OnMouseDown', GenerateClosure(self.OnTimelineMouseDown, self, TIMELINE_DRAG_PAN));
+        selection:SetScript('OnMouseUp', onMouseUp);
+        selection:SetScript('OnHide', function() self:CancelTimelineDrag(); end);
+        local highlight = selection:CreateTexture(nil, 'ARTWORK');
+        highlight:SetAllPoints();
+        highlight:SetColorTexture(1, 1, 1, 0.08);
+        local leftDim = selection:CreateTexture(nil, 'ARTWORK');
+        leftDim:SetPoint('TOPLEFT', timeline, 'TOPLEFT', 0, -TIMELINE_TRACK_INSET);
+        leftDim:SetPoint('BOTTOMRIGHT', selection, 'BOTTOMLEFT');
+        leftDim:SetColorTexture(0, 0, 0, 0.55);
+        local rightDim = selection:CreateTexture(nil, 'ARTWORK');
+        rightDim:SetPoint('TOPLEFT', selection, 'TOPRIGHT');
+        rightDim:SetPoint('BOTTOMRIGHT', timeline, 'BOTTOMRIGHT', 0, TIMELINE_TRACK_INSET);
+        rightDim:SetColorTexture(0, 0, 0, 0.55);
+
+        for _, kind in ipairs({ TIMELINE_DRAG_START, TIMELINE_DRAG_END }) do
+            local handle = CreateFrame('Frame', nil, timeline);
+            handle:SetSize(20, TIMELINE_HEIGHT);
+            handle:SetFrameLevel(selection:GetFrameLevel() + 1);
+            handle:EnableMouse(true);
+            handle:SetScript('OnMouseDown', GenerateClosure(self.OnTimelineMouseDown, self, kind));
+            handle:SetScript('OnMouseUp', onMouseUp);
+            handle:SetScript('OnHide', function() self:CancelTimelineDrag(); end);
+            local thumb = handle:CreateTexture(nil, 'ARTWORK');
+            thumb:SetAtlas('Minimal_SliderBar_Button', true); -- the thumb of MinimalSliderTemplate
+            thumb:SetPoint('CENTER');
+            if kind == TIMELINE_DRAG_START then
+                timeline.StartHandle = handle;
+            else
+                timeline.EndHandle = handle;
+            end
+        end
+        timeline:Hide();
+    end
+
+    local resetZoomButton = CreateFrame('Button', nil, self.Inset, 'UIPanelButtonTemplate, UIButtonTemplate');
+    self.ResetZoomButton = resetZoomButton;
+    do
+        resetZoomButton:SetText(RESET);
+        resetZoomButton:SetPoint('LEFT', timeline, 'RIGHT', 12, 0); -- clear of the end handle
+        resetZoomButton.padding = 40;
+        DynamicResizeButton_Resize(resetZoomButton);
+        resetZoomButton:SetScript('OnEnter', function()
+            GameTooltip:SetOwner(resetZoomButton, 'ANCHOR_TOPLEFT', 0, 0);
+            GameTooltip:AddLine(HIGHLIGHT_FONT_COLOR:WrapTextInColorCode('Show the whole range'));
+            GameTooltip_AddInstructionLine(GameTooltip, NAP:MakeMouseClickMarkup('right', 18) .. ' the graph to reset the zoom');
+            GameTooltip:Show();
+        end);
+        resetZoomButton:SetScript('OnLeave', function()
+            GameTooltip:Hide();
+        end);
+        resetZoomButton:SetOnClickHandler(function()
+            self:ResetZoom();
+        end);
+        resetZoomButton:Hide();
     end
 
     local typeDropdown = CreateFrame('DropdownButton', nil, self, 'WowStyle1DropdownTemplate');
@@ -714,11 +849,15 @@ end
 
 --- @param seconds number
 --- @param useMinutes boolean
+--- @param showTenths boolean? # for bins shorter than a second
 --- @return string
-function GraphFrame:FormatAxisTime(seconds, useMinutes)
+function GraphFrame:FormatAxisTime(seconds, useMinutes, showTenths)
     local sign = seconds < 0 and '-' or '';
     seconds = math.abs(seconds);
-    if useMinutes then
+    if useMinutes and showTenths then
+        local tenths = math_floor(seconds * 10 + 0.5);
+        return ('%s%d:%04.1f'):format(sign, math_floor(tenths / 600), tenths % 600 / 10);
+    elseif useMinutes then
         return ('%s%d:%02d'):format(sign, math_floor(seconds / 60), math_floor(seconds % 60));
     end
 
@@ -982,20 +1121,428 @@ function GraphFrame:ToggleAddonPin(addonName)
     return MenuResponse.Refresh;
 end
 
---- Holds the live graph at pausedAt, or lets it move on again with nil
---- @param pausedAt number?
-function GraphFrame:SetPausedAt(pausedAt)
+--- @return number # the time the live graph ends at
+function GraphFrame:GetNow()
+    return NAP.frozenAt or state.pausedAt or GetTime();
+end
+
+--- Holds the live graph; it keeps the frames it has until it's resumed or paused again, even once they're purged
+--- @param pausedAt number # the GetTime() to hold the live graph at
+function GraphFrame:Pause(pausedAt)
     state.pausedAt = pausedAt;
-    state.pausedBuckets = pausedAt and CopyTable(NAP.snapshots.buckets, true) or nil;
+    state.pausedBuckets = CopyTable(NAP.snapshots.buckets, true);
     if state.live then -- carries on from the frames it has
-        state.live.buckets = state.pausedBuckets or NAP.snapshots.buckets;
+        state.live.buckets = state.pausedBuckets;
     end
     self.PlayButton:UpdateIcon();
 end
 
---- @return number # the time the live graph ends at
-function GraphFrame:GetNow()
-    return NAP.frozenAt or state.pausedAt or GetTime();
+function GraphFrame:Resume()
+    state.pausedAt = nil;
+    state.pausedBuckets = nil;
+    if state.live then -- carries on from the frames it has
+        state.live.buckets = NAP.snapshots.buckets;
+        state.live.levelJob = nil; -- the zoom level that was being filled in isn't shown anymore
+    end
+    self.PlayButton:UpdateIcon();
+    self:ResetZoom(); -- also redraws
+end
+
+--- @return number? startTime # GetTime() based; nil while no graph is shown
+--- @return number? endTime
+function GraphFrame:GetFullTimeRange()
+    local rendered = state.rendered;
+    if not rendered then return nil, nil; end
+    local bins = rendered.bins;
+
+    return bins.origin + rendered.fullFirstBin * bins.binSeconds, bins.origin + (rendered.fullLastBin + 1) * bins.binSeconds;
+end
+
+--- Shows only part of the range, in whole bins within the shown range; zooming in on the live graph pauses it.
+--- @param startTime number # GetTime() based
+--- @param endTime number
+function GraphFrame:SetZoom(startTime, endTime)
+    local rendered = state.rendered;
+    if not rendered then return; end
+
+    state.zoom = { startTime = math_min(startTime, endTime), endTime = math_max(startTime, endTime) };
+    self:GetZoomBins(rendered.bins, rendered.fullFirstBin, rendered.fullLastBin); -- snaps and clamps it
+    if state.zoom and state.range.type == RANGE_TYPE_TIME and not state.pausedAt then
+        self:Pause(rendered.now); -- the moment that is drawn, so the graph doesn't move by a bin
+    end
+    state.yMax = nil; -- fit the Y axis to the zoomed part
+    self:Redraw(true); -- right away, as it follows the cursor
+end
+
+function GraphFrame:ResetZoom()
+    if state.zoom then
+        state.zoom = nil;
+        state.yMax = nil;
+    end
+    self:Redraw(true); -- right away, like SetZoom
+end
+
+--- The bins the zoom shows; clamps the zoom to the given bins, and drops it once it's outside them or covers them all.
+--- @param bins NAP_GraphBins
+--- @param firstBin number
+--- @param lastBin number
+--- @return number firstBin
+--- @return number lastBin
+function GraphFrame:GetZoomBins(bins, firstBin, lastBin)
+    local zoom = state.zoom;
+    if not zoom then return firstBin, lastBin; end
+    local origin, binSeconds = bins.origin, bins.binSeconds;
+    local startBin = (zoom.startTime - origin) / binSeconds; -- in bins; whole for a snapped zoom
+    local endBin = (zoom.endTime - origin) / binSeconds;
+    if endBin <= firstBin or startBin >= lastBin + 1 then
+        state.zoom = nil;
+
+        return firstBin, lastBin;
+    end
+
+    local zoomFirst = math_max(firstBin, math_floor(startBin + 0.5));
+    local zoomLast = math_min(lastBin, math_floor(endBin + 0.5) - 1);
+    local minBins = math_min(MIN_ZOOM_BINS, lastBin - firstBin + 1);
+    if zoomLast - zoomFirst + 1 < minBins then
+        zoomFirst = Clamp(math_floor((startBin + endBin - minBins) / 2 + 0.5), firstBin, lastBin - minBins + 1);
+        zoomLast = zoomFirst + minBins - 1;
+    end
+    if zoomFirst == firstBin and zoomLast == lastBin then
+        state.zoom = nil;
+
+        return firstBin, lastBin;
+    end
+    zoom.startTime, zoom.endTime = origin + zoomFirst * binSeconds, origin + (zoomLast + 1) * binSeconds;
+
+    return zoomFirst, zoomLast;
+end
+
+--- @param frame Frame # the plot's Hover, or the Timeline
+--- @return number? offset # the cursor's distance from the left of the frame, within the frame; nil before the layout
+--- @return number width
+function GraphFrame:GetCursorOffset(frame)
+    local left, width = frame:GetLeft(), frame:GetWidth();
+    if not left or width <= 0 then return nil, 0; end
+    local cursorX = GetCursorPosition() / frame:GetEffectiveScale();
+
+    return Clamp(cursorX - left, 0, width), width;
+end
+
+function GraphFrame:StartZoomDrag()
+    if not state.rendered then return; end
+    local offset = self:GetCursorOffset(self.Hover);
+    if not offset then return; end
+
+    state.dragStart = offset;
+    local hover = self.Hover;
+    hover.hoveredBin = nil;
+    hover.CursorLine:Hide();
+    if GameTooltip:IsOwned(hover) then GameTooltip:Hide(); end
+end
+
+function GraphFrame:UpdateZoomDrag()
+    local dragStart = state.dragStart;
+    local offset = self:GetCursorOffset(self.Hover);
+    if not dragStart or not offset then return; end
+    local highlight = self.Hover.DragHighlight;
+    if math.abs(offset - dragStart) <= MIN_ZOOM_DRAG_WIDTH then
+        highlight:Hide();
+
+        return;
+    end
+
+    highlight:ClearAllPoints();
+    highlight:SetPoint('TOPLEFT', self.Hover, 'TOPLEFT', math_min(dragStart, offset), 0);
+    highlight:SetPoint('BOTTOMRIGHT', self.Hover, 'BOTTOMLEFT', math_max(dragStart, offset), 0);
+    highlight:Show();
+end
+
+--- Zooms in on the dragged part of the plot; a click without dragging does nothing.
+function GraphFrame:FinishZoomDrag()
+    local dragStart = state.dragStart;
+    self:CancelZoomDrag();
+    local rendered = state.rendered;
+    local offset, width = self:GetCursorOffset(self.Hover);
+    if
+        not dragStart
+        or not rendered
+        or not offset
+        or math.abs(offset - dragStart) <= MIN_ZOOM_DRAG_WIDTH
+    then
+        return;
+    end
+
+    local bins = rendered.bins;
+    local startTime = bins.origin + rendered.firstBin * bins.binSeconds;
+    local secondsPerPixel = (rendered.lastBin - rendered.firstBin + 1) * bins.binSeconds / width;
+    self:SetZoom(startTime + dragStart * secondsPerPixel, startTime + offset * secondsPerPixel);
+end
+
+function GraphFrame:CancelZoomDrag()
+    state.dragStart = nil;
+    self.Hover.DragHighlight:Hide();
+end
+
+--- Right-clicking the graph or the timeline resets the zoom, unless a drag is going on.
+function GraphFrame:OnRightClick()
+    if state.dragStart or state.timelineDrag or not state.zoom then return; end
+
+    self:ResetZoom();
+end
+
+--- Shows the timeline below the graph, after a redraw.
+--- @param totalSums table<number, number> # the Addon Total of the plotted bins
+--- @param totalPeaks table<number, number>
+function GraphFrame:UpdateTimeline(totalSums, totalPeaks)
+    local rendered = state.rendered;
+    if not rendered then return; end
+    local view, firstBin, lastBin = self:GetDefaultView(); -- merged already, for the usage
+    if not view then return; end
+
+    self.Timeline:Show();
+    self.ResetZoomButton:SetShown(state.zoom ~= nil);
+    if
+        NAP.db.graphType ~= GRAPH_TYPE_FPS
+        and (view ~= rendered.view or firstBin ~= rendered.viewFirst or lastBin ~= rendered.viewLast)
+    then
+        totalSums, totalPeaks = Data:GetGraphAddonTotal(view, firstBin, lastBin);
+    end
+    self:UpdateOverview(view, firstBin, lastBin, totalSums, totalPeaks);
+    self:UpdateTimelineSelection();
+end
+
+--- The Addon Total, or the framerate, of the whole range as a small line in the timeline, scaled to its own maximum.
+--- @param bins NAP_GraphBins # the whole range, merged
+--- @param firstBin number
+--- @param lastBin number
+--- @param totalSums table<number, number> # covering firstBin to lastBin
+--- @param totalPeaks table<number, number>
+function GraphFrame:UpdateOverview(bins, firstBin, lastBin, totalSums, totalPeaks)
+    local overview = self.Timeline.Overview;
+    local rendered = state.rendered;
+    if not rendered then
+        overview:Clear();
+
+        return;
+    end
+    local graphType = NAP.db.graphType;
+    local frames, frameTime, intervals = bins.frames, bins.frameTime, bins.intervals;
+    local pointCount = math_max(1, math_floor(overview:GetWidth() / OVERVIEW_POINT_SPACING));
+    local binsPerPoint = math_max(1, math_ceil((lastBin - firstBin + 1) / pointCount));
+    -- each point is the highest value of its bins
+    local values, maxValue, point = {}, 0, 0;
+    for pointFirst = firstBin, lastBin, binsPerPoint do
+        local value;
+        for bin = pointFirst, math_min(lastBin, pointFirst + binsPerPoint - 1) do
+            local frameCount = frames[bin];
+            local binValue;
+            if frameCount then
+                if graphType == GRAPH_TYPE_FPS then
+                    local seconds = frameTime[bin];
+                    binValue = seconds and seconds > 0 and (intervals[bin] or 0) / seconds or nil;
+                elseif graphType == GRAPH_TYPE_PEAK then
+                    binValue = totalPeaks[bin] or 0;
+                else
+                    binValue = (totalSums[bin] or 0) / frameCount;
+                end
+            end
+            if binValue and (not value or binValue > value) then
+                value = binValue;
+            end
+        end
+        values[point] = value;
+        if value then
+            maxValue = math_max(maxValue, value);
+        end
+        point = point + 1;
+    end
+
+    -- in seconds, spanning the unmerged range like the handles; merged bins that reach past it are clipped
+    local rawSeconds = bins.binSeconds / (bins.factor or 1);
+    local pointSeconds = binsPerPoint * bins.binSeconds;
+    overview:Draw({ { key = 'overview', color = OVERVIEW_COLOR, values = values } }, {
+        firstBin = 0,
+        lastBin = point - 1,
+        binSeconds = pointSeconds,
+        xMin = rendered.fullFirstBin * rawSeconds,
+        xMax = (rendered.fullLastBin + 1) * rawSeconds,
+        xOffset = firstBin * bins.binSeconds - pointSeconds / 2, -- a point sits in the middle of its bins
+        yMax = maxValue > 0 and maxValue * 1.1 or 1,
+        xGrid = 1,
+        yGrid = 1,
+    }, false);
+end
+
+--- @return number? startTime # GetTime() based; nil while not zoomed
+--- @return number? endTime
+function GraphFrame:GetZoom()
+    local zoom = state.zoom;
+    if not zoom then return nil, nil; end
+
+    return zoom.startTime, zoom.endTime;
+end
+
+--- @return number? startTime # GetTime() based: the part of the range being dragged, zoomed, or the whole range; nil while no graph is shown
+--- @return number? endTime
+function GraphFrame:GetTimelineSelection()
+    local drag = state.timelineDrag;
+    if drag then return drag.startTime, drag.endTime; end
+    if state.zoom then return self:GetZoom(); end
+
+    return self:GetFullTimeRange();
+end
+
+--- Moves the handles, the highlight and the dimmed parts of the timeline to the selection.
+function GraphFrame:UpdateTimelineSelection()
+    local fullStart, fullEnd = self:GetFullTimeRange();
+    local startTime, endTime = self:GetTimelineSelection();
+    local timeline = self.Timeline;
+    local width = timeline:GetWidth();
+    if not fullStart or not fullEnd or not startTime or not endTime or width <= 0 then return; end
+
+    local pixelsPerSecond = width / (fullEnd - fullStart);
+    local left, right = (startTime - fullStart) * pixelsPerSecond, (endTime - fullStart) * pixelsPerSecond;
+    local selection = timeline.Selection;
+    selection:ClearAllPoints();
+    selection:SetPoint('TOPLEFT', timeline, 'TOPLEFT', left, -TIMELINE_TRACK_INSET);
+    selection:SetPoint('BOTTOMRIGHT', timeline, 'BOTTOMLEFT', right, TIMELINE_TRACK_INSET);
+    timeline.StartHandle:ClearAllPoints();
+    timeline.StartHandle:SetPoint('CENTER', timeline, 'LEFT', left, 0);
+    timeline.EndHandle:ClearAllPoints();
+    timeline.EndHandle:SetPoint('CENTER', timeline, 'LEFT', right, 0);
+end
+
+--- @return number? time # GetTime() based, under the cursor, within the whole range; nil while no graph is shown
+function GraphFrame:GetTimelineCursorTime()
+    local fullStart, fullEnd = self:GetFullTimeRange();
+    local offset, width = self:GetCursorOffset(self.Timeline);
+    if not fullStart or not fullEnd or not offset then return nil; end
+    if offset >= width then return fullEnd; end -- exactly, so a drag can tell the cursor is at the edge
+
+    return fullStart + (fullEnd - fullStart) * offset / width;
+end
+
+--- @param kind string # TIMELINE_DRAG_START, TIMELINE_DRAG_END or TIMELINE_DRAG_PAN
+--- @param _ Frame
+--- @param mouseButton string
+function GraphFrame:OnTimelineMouseDown(kind, _, mouseButton)
+    if mouseButton == 'LeftButton' then
+        self:StartTimelineDrag(kind);
+    end
+end
+
+--- @param _ Frame
+--- @param mouseButton string
+function GraphFrame:OnTimelineMouseUp(_, mouseButton)
+    if mouseButton == 'LeftButton' then
+        self:FinishTimelineDrag();
+    elseif mouseButton == 'RightButton' then
+        self:OnRightClick();
+    end
+end
+
+--- Starts dragging a handle of the timeline, or the zoomed part between them; the zoomed part can only be dragged while zoomed.
+--- @param kind string # TIMELINE_DRAG_START, TIMELINE_DRAG_END or TIMELINE_DRAG_PAN
+function GraphFrame:StartTimelineDrag(kind)
+    local cursorTime = self:GetTimelineCursorTime();
+    local startTime, endTime = self:GetTimelineSelection();
+    if
+        not cursorTime
+        or not startTime
+        or not endTime
+        or (kind == TIMELINE_DRAG_PAN and not state.zoom)
+    then
+        return;
+    end
+
+    state.timelineDrag = {
+        kind = kind,
+        startTime = startTime,
+        endTime = endTime,
+        grabTime = cursorTime,
+        grabStartTime = startTime,
+        grabEndTime = endTime,
+        appliedAt = -math.huge,
+        isChanged = false,
+    };
+    if kind ~= TIMELINE_DRAG_PAN then
+        GameTooltip:SetOwner(kind == TIMELINE_DRAG_START and self.Timeline.StartHandle or self.Timeline.EndHandle, 'ANCHOR_TOP');
+        self:UpdateTimelineTooltip();
+    end
+end
+
+--- Moves what is dragged on the timeline to the cursor, and zooms to it, at most every TIMELINE_APPLY_INTERVAL.
+--- @param isFinal boolean? # zoom to it now
+function GraphFrame:UpdateTimelineDrag(isFinal)
+    local drag = state.timelineDrag;
+    local rendered = state.rendered;
+    local cursorTime = self:GetTimelineCursorTime();
+    local fullStart, fullEnd = self:GetFullTimeRange();
+    if not drag or not rendered or not cursorTime or not fullStart or not fullEnd then return; end
+
+    local startTime, endTime = drag.startTime, drag.endTime;
+    local minSeconds = math_min(MIN_ZOOM_BINS, rendered.fullLastBin - rendered.fullFirstBin + 1) * rendered.bins.binSeconds;
+    -- moved as far as the cursor, so a click without moving changes nothing
+    local moved = cursorTime - drag.grabTime;
+    -- the cursor stops at the timeline's edges; there, a handle grabbed off its centre still goes all the way
+    if moved ~= 0 and cursorTime <= fullStart then
+        moved = -math.huge;
+    elseif moved ~= 0 and cursorTime >= fullEnd then
+        moved = math.huge;
+    end
+    if drag.kind == TIMELINE_DRAG_START then
+        startTime = Clamp(drag.grabStartTime + moved, fullStart, endTime - minSeconds);
+    elseif drag.kind == TIMELINE_DRAG_END then
+        endTime = Clamp(drag.grabEndTime + moved, startTime + minSeconds, fullEnd);
+    else
+        local width = endTime - startTime;
+        startTime = Clamp(drag.grabStartTime + moved, fullStart, fullEnd - width);
+        endTime = startTime + width;
+    end
+    if startTime ~= drag.startTime or endTime ~= drag.endTime then
+        drag.startTime, drag.endTime, drag.isChanged = startTime, endTime, true;
+        self:UpdateTimelineSelection();
+        self:UpdateTimelineTooltip();
+    end
+    local now = GetTime();
+    if drag.isChanged and (isFinal or now - drag.appliedAt >= TIMELINE_APPLY_INTERVAL) then
+        drag.isChanged, drag.appliedAt = false, now;
+        self:SetZoom(startTime, endTime);
+    end
+end
+
+function GraphFrame:UpdateTimelineTooltip()
+    local drag = state.timelineDrag;
+    if not drag or drag.kind == TIMELINE_DRAG_PAN then return; end
+    local isStart = drag.kind == TIMELINE_DRAG_START;
+    local handle = isStart and self.Timeline.StartHandle or self.Timeline.EndHandle;
+    local fullStart, fullEnd = self:GetFullTimeRange();
+    if not GameTooltip:IsOwned(handle) or not fullStart or not fullEnd then return; end
+
+    local time = isStart and drag.startTime or drag.endTime;
+    if state.range.type == RANGE_TYPE_TIME then
+        GameTooltip:SetText(('%.1f seconds ago'):format(fullEnd - time));
+    else
+        GameTooltip:SetText(self:FormatAxisTime(time - fullStart, true, state.rendered.bins.binSeconds < 1));
+    end
+end
+
+function GraphFrame:FinishTimelineDrag()
+    if not state.timelineDrag then return; end
+
+    self:UpdateTimelineDrag(true);
+    self:CancelTimelineDrag();
+end
+
+--- Stops dragging on the timeline; what wasn't applied yet is dropped.
+function GraphFrame:CancelTimelineDrag()
+    if not state.timelineDrag then return; end
+
+    state.timelineDrag = nil;
+    if GameTooltip:IsOwned(self.Timeline.StartHandle) or GameTooltip:IsOwned(self.Timeline.EndHandle) then
+        GameTooltip:Hide();
+    end
+    self:UpdateTimelineSelection(); -- back to the zoom, snapped to whole bins
 end
 
 function GraphFrame:UpdateTableButtonPoint()
@@ -1011,17 +1558,17 @@ end
 local sortedSeries; -- reused by the tooltip
 function GraphFrame:UpdateHover()
     local rendered = state.rendered;
-    if not rendered then return; end
+    if not rendered or state.dragStart then return; end
     local hover = self.Hover;
-    local cursorX = GetCursorPosition() / hover:GetEffectiveScale();
-    local left, width = hover:GetLeft(), hover:GetWidth();
-    if not left or width <= 0 then return; end
-    local fraction = Clamp((cursorX - left) / width, 0, 1);
-    local bin = Clamp(rendered.firstBin + math_floor(fraction * (rendered.lastBin - rendered.firstBin + 1)), rendered.firstBin, rendered.lastBin);
+    local offset, width = self:GetCursorOffset(self.Hover);
+    if not offset then return; end
+    local xMin, xMax = rendered.xMin, rendered.xMax;
+    local view = rendered.view;
+    local cursorSeconds = xMin + (xMax - xMin) * offset / width + rendered.xOffset; -- since the bins' origin
+    local bin = Clamp(math_floor(cursorSeconds / view.binSeconds), rendered.viewFirst, rendered.viewLast);
     if bin == hover.hoveredBin then return; end
     hover.hoveredBin = bin;
 
-    local xMin, xMax = rendered.xMin, rendered.xMax;
     local x = rendered.xOfBin(bin);
     hover.CursorLine:ClearAllPoints();
     hover.CursorLine:SetPoint('TOP', hover, 'TOPLEFT', width * (x - xMin) / (xMax - xMin), 0);
@@ -1052,8 +1599,7 @@ function GraphFrame:UpdateHover()
         return a.title < b.title;
     end);
 
-    local bins = rendered.bins;
-    local frameCount = bins.frames[bin];
+    local frameCount = view.frames[bin];
     for index, series in ipairs(sortedSeries) do
         if index > MAX_TOOLTIP_LINES then
             GameTooltip:AddLine(('+ %d more'):format(#sortedSeries - MAX_TOOLTIP_LINES), GRAY_FONT_COLOR:GetRGB());
@@ -1064,17 +1610,17 @@ function GraphFrame:UpdateHover()
             local value = series.values[bin];
             valueText = value and ('%.1f FPS'):format(value) or '-';
         elseif FRAME_TIME_SERIES_KEY == series.key then
-            local seconds, intervalCount = bins.frameTime[bin], bins.intervals[bin];
+            local seconds, intervalCount = view.frameTime[bin], view.intervals[bin];
             if seconds and intervalCount and seconds > 0 then
                 valueText = ('%.1f / %.1f ms (%.0f / %.0f FPS)'):format(
                     seconds * 1000 / intervalCount,
-                    (bins.maxInterval[bin] or 0) * 1000,
+                    (view.maxInterval[bin] or 0) * 1000,
                     intervalCount / seconds,
-                    1 / bins.maxInterval[bin]
+                    1 / view.maxInterval[bin]
                 );
             end
         elseif frameCount then
-            local sums, peaks = bins.sum[series.key], bins.peak[series.key];
+            local sums, peaks = view.sum[series.key], view.peak[series.key];
             if SELECTION_TOTAL_KEY == series.key then
                 sums, peaks = rendered.selectionSums, rendered.selectionPeaks;
             elseif TOTAL_KEY == series.key then
@@ -1105,7 +1651,20 @@ end
 
 --- @return table<string, number> # [addonName] = total CPU ms in the shown bins, for addons that are not excluded
 function GraphFrame:GetAddonUsage()
-    return Data:GetGraphAddonUsage(self:GetBinsAndRange());
+    local view, firstBin, lastBin = self:GetDefaultView();
+
+    return Data:GetGraphAddonUsage(view, firstBin, lastBin);
+end
+
+--- The whole range, merged into at most MAX_POINTS bins; the zoom doesn't change it
+--- @return NAP_GraphBins? view
+--- @return number firstBin
+--- @return number lastBin
+function GraphFrame:GetDefaultView()
+    local bins, firstBin, lastBin = self:GetBinsAndRange();
+    if not bins or lastBin < firstBin then return nil, 0, 0; end
+
+    return Data:GetGraphView(bins, firstBin, lastBin, firstBin, lastBin, state.range.type == RANGE_TYPE_TIME);
 end
 
 --- @return NAP_GraphBins? bins
@@ -1150,8 +1709,18 @@ function GraphFrame:ApplyRange()
     local previous = state.range;
     state.range = range;
     self:UpdateRangeText();
-    if range.type ~= previous.type or range.snapshot ~= previous.snapshot or range.timeRange ~= previous.timeRange then
+    local isNewRange = range.type ~= previous.type or range.snapshot ~= previous.snapshot or range.timeRange ~= previous.timeRange;
+    local isNewGroup = state.rangeGroup ~= state.appliedRangeGroup;
+    state.appliedRangeGroup = state.rangeGroup;
+    if isNewRange then
+        state.zoom = nil;
+        if range.type == RANGE_TYPE_TIME and previous.type == RANGE_TYPE_TIME then -- shows the latest frames again
+            state.pausedAt, state.pausedBuckets = nil, nil;
+            self.PlayButton:UpdateIcon();
+        end
         self:Invalidate();
+    elseif isNewGroup and state.zoom then
+        self:ResetZoom();
     end
 end
 
@@ -1164,6 +1733,9 @@ function GraphFrame:UpdateRangeText()
 end
 
 function GraphFrame:Invalidate()
+    if state.live then
+        state.live.levelJob = nil; -- stops filling in a zoom level of bins that are thrown away
+    end
     state.live = nil;
     state.yMax = nil;
     state.lastAutoRank = 0;
@@ -1175,7 +1747,11 @@ end
 function GraphFrame:UpdateLiveBins()
     local isComplete;
     local buckets = state.pausedBuckets or NAP.snapshots.buckets;
-    state.live, isComplete = Data:UpdateGraphLiveBins(state.live, buckets, state.range.timeRange, self:GetNow(), state.liveSelection);
+    local previous = state.live;
+    state.live, isComplete = Data:UpdateGraphLiveBins(previous, buckets, state.range.timeRange, self:GetNow(), state.liveSelection);
+    if previous and previous ~= state.live then
+        previous.levelJob = nil; -- stops filling in a zoom level of bins that are thrown away
+    end
 
     return isComplete;
 end
@@ -1282,10 +1858,15 @@ function GraphFrame:Redraw(force)
         return;
     end
     state.lastRenderedBin = lastBin;
+    -- the usage and the legend cover the whole range; the rest only what is plotted
+    local fullFirstBin, fullLastBin = firstBin, lastBin;
+    local usage = self:GetAddonUsage(); -- before the zoom's view, so filling in the zoom level over frames isn't replaced by this one
+    firstBin, lastBin = self:GetZoomBins(bins, firstBin, lastBin);
+    -- what's plotted: the bins merged into at most MAX_POINTS
+    local view, viewFirst, viewLast = Data:GetGraphView(bins, firstBin, lastBin, fullFirstBin, fullLastBin, isLive);
 
     local keys = {};
     local addonKeys = {}; -- the addon lines
-    local usage = self:GetAddonUsage();
     local hasSelectionTotal, showSelectionTotal = false, false;
     if graphType == GRAPH_TYPE_FPS then
         keys[1] = FPS_SERIES_KEY;
@@ -1352,7 +1933,7 @@ function GraphFrame:Redraw(force)
     end
     local colors = self:AssignColors(keys);
 
-    local totalSums, totalPeaks, isTotalEstimated = Data:GetGraphAddonTotal(bins, firstBin - 1, lastBin); -- the plot's line starts a bin early
+    local totalSums, totalPeaks, isTotalEstimated = Data:GetGraphAddonTotal(view, viewFirst - 1, viewLast); -- the plot's line starts a bin early
 
     -- a live graph that only moved on keeps the values and lines it has, and adds the new bins; any other change starts over.
     -- The lines follow the addons' CPU time, so their order changes often; that doesn't change the lines themselves
@@ -1361,29 +1942,31 @@ function GraphFrame:Redraw(force)
     local layoutKey = ('%s|%s|%s|%s|%s'):format(
         graphType, tostring(NAP.db.graphFramerateMode), tostring(isTotalEstimated), tostring(showSelectionTotal), table.concat(sortedKeys, '|')
     );
+    -- only the unzoomed live range moves on like that; its view is the live bins themselves
     local previous = state.rendered;
     if
         force
         or not isLive
+        or state.zoom
         or not previous
-        or previous.bins ~= bins
+        or previous.view ~= view
         or previous.layoutKey ~= layoutKey
-        or lastBin < previous.lastBin
-        or firstBin > previous.lastBin + 1
+        or viewLast < previous.viewLast
+        or viewFirst > previous.viewLast + 1
     then
         previous = nil;
     end
 
     local selectionSums, selectionEstimatePeaks, selectionPeaks, selectionNote, selectionPeaksAreEstimate;
     if showSelectionTotal then
-        selectionSums, selectionEstimatePeaks, selectionPeaks, selectionNote, selectionPeaksAreEstimate = self:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous);
+        selectionSums, selectionEstimatePeaks, selectionPeaks, selectionNote, selectionPeaksAreEstimate = self:GetSelectionTotal(bins, view, viewFirst, viewLast, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous);
         if previous and previous.selectionPeaksAreEstimate ~= selectionPeaksAreEstimate then
             previous = nil; -- the exact peaks came in, or a new selection is being added up
         end
     end
 
     local isFramerateCoupled = NAP.db.graphFramerateMode ~= FRAMERATE_MODE_SEPARATE;
-    local series, maxValue, maxFps, binMax, binMaxFps = self:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous);
+    local series, maxValue, maxFps, binMax, binMaxFps = self:BuildSeries(keys, colors, bins, view, viewFirst, viewLast, totalSums, totalPeaks, selectionSums, selectionPeaks, previous);
 
     -- the frame budget, or the FPS target; the FPS target is always kept in view
     local budgetValue, budgetTitle;
@@ -1412,17 +1995,19 @@ function GraphFrame:Redraw(force)
         series[#series].scale = yMax / (fpsStep * gridCount);
     end
 
-    local timeText, xMin, xMax;
-    local binSeconds = bins.binSeconds;
-    local xOffset = isLive and -(lastBin + 1) * binSeconds or 0; -- the live graph ends at 0, at the end of the last bin
-    local xOfBin = function(bin) return (bin + 1) * binSeconds + xOffset; end;
+    -- the axis spans the plotted bins; merged bins are drawn at their end, within it
+    local rawSeconds, binSeconds = bins.binSeconds, view.binSeconds;
+    local xOffset = isLive and (fullLastBin + 1) * rawSeconds or 0; -- the end of the live range is 0 seconds ago
+    local xMin, xMax = firstBin * rawSeconds - xOffset, (lastBin + 1) * rawSeconds - xOffset;
+    local xOfBin = function(bin) return Clamp((bin + 1) * binSeconds - xOffset, xMin, xMax); end;
+    local timeText;
     if isLive then
-        xMin, xMax = -bins.numBins * binSeconds, 0;
-        timeText = function(bin) return ('%.1f seconds ago'):format(-xOffset - (bin + 0.5) * binSeconds); end;
+        timeText = function(bin) return ('%.1f seconds ago'):format(xOffset - (bin + 0.5) * binSeconds); end;
     else
-        xMin, xMax = 0, (lastBin + 1) * binSeconds;
+        local showTenths = binSeconds < 1;
         timeText = function(bin)
-            return self:FormatAxisTime(bin * binSeconds, true) .. ' - ' .. self:FormatAxisTime((bin + 1) * binSeconds, true);
+            return self:FormatAxisTime(math_max(xMin, bin * binSeconds), true, showTenths) .. ' - '
+                .. self:FormatAxisTime(math_min(xMax, (bin + 1) * binSeconds), true, showTenths);
         end;
     end
 
@@ -1456,24 +2041,32 @@ function GraphFrame:Redraw(force)
         t_insert(paths, { key = entry.key, color = entry.color, values = entry.values, scale = entry.scale });
     end
     self.Plot:Draw(paths, {
-        firstBin = firstBin,
-        lastBin = lastBin,
+        firstBin = viewFirst,
+        lastBin = viewLast,
         binSeconds = binSeconds,
         xMin = xMin,
         xMax = xMax,
-        xOffset = xOffset,
+        xOffset = -xOffset,
         yMax = yMax,
         xGrid = xGrid,
         yGrid = yGrid,
     }, previous ~= nil);
 
-    self:UpdateXLabels(xMin, xMax, xGrid, span >= 120);
+    -- also zoomed into a long range, as the timeline and hover show minutes there
+    self:UpdateXLabels(xMin, xMax, xGrid, span >= 120 or math_max(math.abs(xMin), math.abs(xMax)) >= 120);
     self:HideMessage();
     state.rendered = {
         series = series,
         bins = bins,
         firstBin = firstBin,
         lastBin = lastBin,
+        view = view,
+        viewFirst = viewFirst,
+        viewLast = viewLast,
+        xOffset = xOffset,
+        fullFirstBin = fullFirstBin,
+        fullLastBin = fullLastBin,
+        now = now,
         xOfBin = xOfBin,
         xMin = xMin,
         xMax = xMax,
@@ -1492,6 +2085,7 @@ function GraphFrame:Redraw(force)
         selectionNote = selectionNote,
         selectionPeaksAreEstimate = selectionPeaksAreEstimate,
     };
+    self:UpdateTimeline(totalSums, totalPeaks);
     self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, bins.titles));
     self.Hover.hoveredBin = nil;
 end
@@ -1518,8 +2112,9 @@ function GraphFrame:IsSelectionTotalExact(bins, selectionKey)
 end
 
 --- The Selection Total: the shown addons added up; their peaks only add up to an upper bound, until they're added up frame by frame
---- @param bins NAP_GraphBins
---- @param firstBin number # the first bin in view; the one before it is added up too, for the line into the view
+--- @param bins NAP_GraphBins # the range's bins, which hold the frame by frame Selection Total once it's added up
+--- @param view NAP_GraphBins # what's plotted: bins, or a zoom level of them
+--- @param firstBin number # in view bins: the first bin in view; the one before it is added up too, for the line into the view
 --- @param lastBin number
 --- @param addonKeys string[] # the shown addons
 --- @param totalPeaks table<number, number> # the Addon Total
@@ -1532,17 +2127,17 @@ end
 --- @return table<number, number> peaks # the exact peaks once they're added up, otherwise estimatePeaks
 --- @return string? note # why the peaks are an upper bound for now
 --- @return boolean peaksAreEstimate
-function GraphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous)
+function GraphFrame:GetSelectionTotal(bins, view, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous)
     local selectionSums = previous and previous.selectionSums or {};
     local estimatePeaks = previous and previous.selectionEstimatePeaks or {};
-    local fromBin = previous and previous.lastBin + 1 or firstBin - 1;
+    local fromBin = previous and previous.viewLast + 1 or firstBin - 1;
     if previous then
-        self:DropBins(previous.firstBin - 1, firstBin - 2, selectionSums, estimatePeaks);
+        self:DropBins(previous.viewFirst - 1, firstBin - 2, selectionSums, estimatePeaks);
     end
     for bin = fromBin, lastBin do
         local sum, peak = 0, 0;
         for _, addonName in ipairs(addonKeys) do
-            local sums, peaks = bins.sum[addonName], bins.peak[addonName];
+            local sums, peaks = view.sum[addonName], view.peak[addonName];
             sum = sum + (sums and sums[bin] or 0);
             peak = peak + (peaks and peaks[bin] or 0);
         end
@@ -1558,7 +2153,7 @@ function GraphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalP
         selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
     end
     if self:IsSelectionTotalExact(bins, selectionKey) then
-        return selectionSums, estimatePeaks, bins.peak[SELECTION_TOTAL_KEY] or {}, nil, false;
+        return selectionSums, estimatePeaks, view.peak[SELECTION_TOTAL_KEY] or {}, nil, false;
     end
 
     return selectionSums, estimatePeaks, estimatePeaks, selectionNote, true;
@@ -1567,8 +2162,9 @@ end
 --- The values of each line, bin by bin
 --- @param keys string[] # the lines
 --- @param colors table<string, number[]>
---- @param bins NAP_GraphBins
---- @param firstBin number # the first bin in view; the one before it gets values too, for the line into the view
+--- @param bins NAP_GraphBins # the range's bins, for the titles
+--- @param view NAP_GraphBins # what's plotted: bins, or a zoom level of them
+--- @param firstBin number # in view bins: the first bin in view; the one before it gets values too, for the line into the view
 --- @param lastBin number
 --- @param totalSums table<number, number> # the Addon Total
 --- @param totalPeaks table<number, number>
@@ -1580,23 +2176,23 @@ end
 --- @return number maxFps # the highest plain FPS, which has its own scale
 --- @return table<number, number> binMax # bin -> the highest value on the Y axis in it, kept for the next live redraw
 --- @return table<number, number> binMaxFps # bin -> the highest plain FPS in it
-function GraphFrame:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous)
+function GraphFrame:BuildSeries(keys, colors, bins, view, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous)
     local graphType = NAP.db.graphType;
     local isCombined = graphType == GRAPH_TYPE_COMBINED;
-    local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
+    local frames, frameTime, intervals, maxInterval = view.frames, view.frameTime, view.intervals, view.maxInterval;
     local isFramerateCoupled = NAP.db.graphFramerateMode ~= FRAMERATE_MODE_SEPARATE;
     -- the highest value of each bin over every line: a live redraw only adds the new bins', rather than going over every line again
     local binMax = previous and previous.binMax or {};
     local binMaxFps = previous and previous.binMaxFps or {};
     if previous then
-        self:DropBins(previous.firstBin, firstBin - 1, binMax, binMaxFps);
+        self:DropBins(previous.viewFirst, firstBin - 1, binMax, binMaxFps);
     end
     local series = {};
     local previousSeries = {};
     for _, entry in ipairs(previous and previous.series or {}) do
         previousSeries[entry.key] = entry;
     end
-    local fromBin = previous and previous.lastBin + 1 or firstBin - 1;
+    local fromBin = previous and previous.viewLast + 1 or firstBin - 1;
     for keyIndex, key in ipairs(keys) do
         local sums, peaks;
         if SELECTION_TOTAL_KEY == key then
@@ -1604,14 +2200,14 @@ function GraphFrame:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums
         elseif TOTAL_KEY == key then
             sums, peaks = totalSums, totalPeaks;
         else
-            sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
+            sums, peaks = view.sum[key] or {}, view.peak[key] or {};
         end
         -- on the Average & Peak graph, values are the averages, and peakValues the peaks
         local values, peakValues;
         local entry = previousSeries[key];
         if entry then
             values, peakValues = entry.values, entry.peakValues;
-            self:DropBins(previous.firstBin - 1, firstBin - 2, values, peakValues);
+            self:DropBins(previous.viewFirst - 1, firstBin - 2, values, peakValues);
         else
             values, peakValues = {}, isCombined and {} or nil;
         end
@@ -2073,16 +2669,20 @@ function GraphFrame:ShowMessage(text, showActiveModeButton)
     self.xLabelPool:ReleaseAll();
     self.fpsLabelPool:ReleaseAll();
     self.FpsUnitLabel:Hide();
+    self.Timeline:Hide();
+    self.ResetZoomButton:Hide();
     self:UpdateLegend({});
     self.MessageText:SetText(text);
     self.MessageText:Show();
     self.ActiveModeButton:SetShown(showActiveModeButton);
+    self.Hover:Hide(); -- nothing to hover or zoom into, and it covers the button; also ends a zoom drag
 end
 
 function GraphFrame:HideMessage()
     self.Plot:Show();
     self.MessageText:Hide();
     self.ActiveModeButton:Hide();
+    self.Hover:Show();
 end
 
 function GraphFrame:OnFpsTargetChanged()
@@ -2096,6 +2696,13 @@ end
 function GraphFrame:OnSnapshotGraphReady(snapshot)
     if not state.isInitialized then return; end
 
+    -- a long fight's zoom level is being merged over frames; showing it now would merge the rest of it in this frame
+    local bins = NAP.snapshotGraphs[snapshot];
+    if bins and bins.levelJob then
+        RunNextFrame(function() self:OnSnapshotGraphReady(snapshot); end);
+
+        return;
+    end
     if state.range.snapshot == snapshot then
         self:DeferRedraw();
     elseif state.rangeGroup ~= RANGE_GROUP_TIME then
@@ -2105,12 +2712,27 @@ end
 
 function GraphFrame:OnUpdate()
     local now = GetTime();
+    if state.dragStart then
+        self:UpdateZoomDrag(); -- no redraws, so the dragged part stays where the cursor put it
+
+        return;
+    end
+    if state.timelineDrag then
+        self:UpdateTimelineDrag(); -- redraws through SetZoom only, so the full range stays put
+    end
     if state.lastRedraw == now then return; end -- at most once per frame; what's asked for since waits for the next one
+    local isCatchingUp = state.isCatchingUp and state.range.type == RANGE_TYPE_TIME;
+    if state.timelineDrag then
+        -- zooming paused it, so the full range stays put while the frames since are added
+        if state.isGraphDirty or isCatchingUp then self:Redraw(true); end
+
+        return;
+    end
     local isResized = state.resizedAt and (now - state.resizedAt >= RESIZE_REDRAW_DELAY);
     if isResized then
         state.resizedAt = nil;
     end
-    if isResized or state.isGraphDirty or (state.isCatchingUp and state.range.type == RANGE_TYPE_TIME) then
+    if isResized or state.isGraphDirty or isCatchingUp then
         self:Redraw(true);
     elseif state.isLegendHeld and not self.Legend:IsMouseOver() then
         self:UpdateLegend(state.legendEntries); -- sorted again, now the cursor left

@@ -28,7 +28,7 @@ local PEAK_ID_SUFFIX = '\001peak'; -- a peak line's path id is its key with this
 local LineGraphMixin = {};
 NAP.LineGraphMixin = LineGraphMixin;
 
---- @param gridColor number[]
+--- @param gridColor number[]? # nil draws no grid and no Y labels
 function LineGraphMixin:OnLoad(gridColor)
     self.gridColor = gridColor;
     self.paths, self.pathsById = {}, {};
@@ -90,14 +90,17 @@ function LineGraphMixin:Draw(paths, view, isIncremental)
         end
     end
     if
-        not last
-        or last.width ~= width
-        or last.height ~= height
-        or last.xMin ~= view.xMin
-        or last.xMax ~= view.xMax
-        or last.yMax ~= view.yMax
-        or last.xGrid ~= view.xGrid
-        or last.yGrid ~= view.yGrid
+        self.gridColor
+        and (
+            not last
+            or last.width ~= width
+            or last.height ~= height
+            or last.xMin ~= view.xMin
+            or last.xMax ~= view.xMax
+            or last.yMax ~= view.yMax
+            or last.xGrid ~= view.xGrid
+            or last.yGrid ~= view.yGrid
+        )
     then
         self:DrawGrid(view);
     end

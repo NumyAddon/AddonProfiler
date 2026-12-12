@@ -22,6 +22,8 @@ local Enum_AddOnProfilerMetric_RecentAverageTime = Enum.AddOnProfilerMetric.Rece
 local Enum_AddOnProfilerMetric_EncounterAverageTime = Enum.AddOnProfilerMetric.EncounterAverageTime;
 local Enum_AddOnProfilerMetric_PeakTime = Enum.AddOnProfilerMetric.PeakTime;
 
+local MAX_BIN_SECONDS = 0.5;
+
 NAP.eventFrame = CreateFrame('Frame');
 
 -- the metrics that can be fake reset, since they're just incremental
@@ -128,6 +130,7 @@ NAP.ADDON_PROFILING_DISABLED_WARNING = ADDON_PROFILING_DISABLED_WARNING;
 
 local MAX_POINTS = 300;
 local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
+local LEVEL_BINS_PER_STEP = 64; -- bins merged per series and side between time checks, when a zoom level is filled in over frames
 local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
 local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
 local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
@@ -1213,7 +1216,7 @@ end
 --- @return NAP_TickSeries
 function Data:GetTickSeries(bins, bucket, onlyAddons, excludedAddons)
     --- @type NAP_TickSeries
-    local series = { lastTicks = {}, sums = {}, peaks = {} };
+    local series = { bins = bins, isSelectionOnly = onlyAddons == NO_ADDONS, lastTicks = {}, sums = {}, peaks = {} };
     local allLastTicks, allSums, allPeaks = series.lastTicks, series.sums, series.peaks;
     local binSums, binPeaks = bins.sum, bins.peak;
     local count = 0;
@@ -1277,10 +1280,12 @@ function Data:AddAddonTicksToBins(series, tickBins, firstTick, lastTick)
     end
 
     local total, excluded, selection = series.total, series.excluded, series.selection;
-    if not total and not selection then return; end
+    local firstBin, lastBin;
     for tickIndex = firstTick, lastTick do
         local bin = tickBins[tickIndex];
         if bin then
+            firstBin = firstBin or bin;
+            lastBin = bin;
             local totalMs = total and total[tickIndex];
             if totalMs then
                 if excluded then
@@ -1316,6 +1321,17 @@ function Data:AddAddonTicksToBins(series, tickBins, firstTick, lastTick)
                     end
                 end
             end
+        end
+    end
+
+    local bins = series.bins;
+    if bins.levels and firstBin then -- ticks are in time order, so their bins are too
+        if series.isSelectionOnly then -- its merged bins are redone on their own
+            bins.selectionDirtyFrom = math_min(bins.selectionDirtyFrom or math.huge, firstBin);
+            bins.selectionDirtyTo = math_max(bins.selectionDirtyTo or -math.huge, lastBin);
+        else
+            bins.dirtyFrom = math_min(bins.dirtyFrom or math.huge, firstBin);
+            bins.dirtyTo = math_max(bins.dirtyTo or -math.huge, lastBin);
         end
     end
 end
@@ -1448,16 +1464,52 @@ function Data:MergeBins(values, factor, keepMax)
     return merged;
 end
 
---- Doubles the bin size until untilTimestamp fits in MAX_POINTS bins, merging the bins collected so far
+--- @param source table<number, number> # bin -> value
+--- @param target table<number, number> # level bin -> value
+--- @param levelBins number[] # the level bins to merge
+--- @param factor number # bins per level bin
+--- @param keepMax boolean # false adds up the merged values
+function Data:MergeIntoLevel(source, target, levelBins, factor, keepMax)
+    for _, levelBin in ipairs(levelBins) do
+        local merged;
+        local firstBin = levelBin * factor;
+        for bin = firstBin, firstBin + factor - 1 do
+            local value = source[bin];
+            if not value then -- a lot of bins will probably be empty
+            elseif not merged then
+                merged = value;
+            elseif keepMax then
+                if value > merged then merged = value; end
+            else
+                merged = merged + value;
+            end
+        end
+        target[levelBin] = merged;
+    end
+end
+
+--- @param duration number
+--- @return number binSeconds # MIN_BIN_SECONDS, doubled while the duration needs more than MAX_POINTS bins, up to MAX_BIN_SECONDS
+function Data:GetGraphBinSeconds(duration)
+    local binSeconds = MIN_BIN_SECONDS;
+    while ((duration / binSeconds) > MAX_POINTS) and ((binSeconds * 2) <= MAX_BIN_SECONDS) do
+        binSeconds = binSeconds * 2;
+    end
+
+    return binSeconds;
+end
+
+--- Doubles the bin size while untilTimestamp needs more than MAX_POINTS bins, up to MAX_BIN_SECONDS, merging the bins collected so far
 --- @param bins NAP_GraphBins
 --- @param untilTimestamp number
 function Data:FitSnapshotBins(bins, untilTimestamp)
     local factor = 1;
-    while (untilTimestamp - bins.origin) / (bins.binSeconds * factor) > MAX_POINTS do
+    while (((untilTimestamp - bins.origin) / (bins.binSeconds * factor)) > MAX_POINTS) and ((bins.binSeconds * factor * 2) <= MAX_BIN_SECONDS) do
         factor = factor * 2;
     end
     if factor == 1 then return; end
 
+    bins.levels, bins.levelJob, bins.dirtyFrom, bins.dirtyTo = nil, nil, nil, nil;
     bins.binSeconds = bins.binSeconds * factor;
     bins.frames = self:MergeBins(bins.frames, factor, false);
     bins.frameTime = self:MergeBins(bins.frameTime, factor, false);
@@ -1525,7 +1577,7 @@ function Data:BuildSnapshotGraph(snapshot)
     if bins then
         self:FitSnapshotBins(bins, snapshot.endTime);
     else
-        bins = self:NewSnapshotBins(snapshot.startTime, math_max(MIN_BIN_SECONDS, duration / MAX_POINTS));
+        bins = self:NewSnapshotBins(snapshot.startTime, self:GetGraphBinSeconds(duration));
         NAP.snapshotGraphs[snapshot] = bins;
     end
     -- ticks recorded later in the closing frame share its timestamp; leave them out, so a Selection Total added up later sees the same frames
@@ -1558,6 +1610,10 @@ function Data:BuildSnapshotGraph(snapshot)
             end
         end
         bins.isPending = false;
+        -- while the graph is open, the default zoom level is merged over the next frames, so it's ready to show; otherwise it's merged when shown
+        if NAP.GraphFrame:IsShown() then
+            self:GetGraphView(bins, 0, bins.lastBin, 0, bins.lastBin, false, true);
+        end
         self:SaveSnapshotGraphs(); -- before the graph window, so an error there can't stop it
         NAP.GraphFrame:OnSnapshotGraphReady(snapshot);
 
@@ -1602,12 +1658,13 @@ function Data:FromSavedValues(saved, scale)
     return values;
 end
 
---- Encodes a finished snapshot graph into snapshot.graph, for the saved variables; spread over frames
+--- Encodes a finished snapshot graph into snapshot.graph, for the saved variables; spread over frames.
+--- The Selection Total is saved on its own, by EncodeSnapshotSelection.
 --- @param snapshot NAP_Snapshot
 --- @param bins NAP_GraphBins # finished snapshot bins
 function Data:EncodeSnapshotGraph(snapshot, bins)
     local numBins = bins.lastBin + 1;
-    -- listed now, as a new Selection Total can be added to bins.sum meanwhile; it's saved with its addons, at the end
+    -- listed now, as a new Selection Total can be added to bins.sum meanwhile
     local addonNames = {};
     for addonName in pairs(bins.sum) do
         if SELECTION_TOTAL_KEY ~= addonName then
@@ -1616,12 +1673,11 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
     end
     local addons = {};
     local index = 0;
-    local serialized, savedSelectionKey;
+    local serialized;
     local function step(stopAt)
         if serialized then
             local graph = C_EncodingUtil.CompressString(serialized, Enum.CompressionMethod.Deflate);
             snapshot.graph = graph;
-            bins.savedSelectionKey = savedSelectionKey;
             bins.encodeStep = nil;
 
             return true;
@@ -1633,12 +1689,6 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
                 local excludedAddons = {};
                 for name in pairs(bins.excludedAddons or {}) do
                     t_insert(excludedAddons, name);
-                end
-                -- its frames are gone after a reload, so it can't be added up again
-                local selection;
-                local selectionAddons, selectionPeaks = bins.selection, bins.peak[SELECTION_TOTAL_KEY];
-                if selectionAddons and selectionPeaks and not bins.selectionPending then
-                    selection = { addons = selectionAddons, peak = self:ToSavedValues(selectionPeaks, numBins, US_PER_MS) };
                 end
                 --- @type NAP_SavedSnapshotGraph
                 local saved = {
@@ -1652,18 +1702,22 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
                     intervals = self:ToSavedValues(bins.intervals, numBins, 1),
                     maxInterval = self:ToSavedValues(bins.maxInterval, numBins, US_PER_SECOND),
                     addons = addons,
-                    selection = selection,
                 };
                 serialized = C_EncodingUtil.SerializeCBOR(saved);
-                savedSelectionKey = selection and bins.selectionKey or nil;
 
                 return false; -- compressed on the next frame, each takes a few ms
             end
-            local sums = self:ToSavedValues(bins.sum[addonName], numBins, US_PER_MS);
-            local peaks = self:ToSavedValues(bins.peak[addonName], numBins, US_PER_MS);
-            -- idle addons get a series too, while a keystone is open
-            if math_max(unpack(sums)) > 0 or math_max(unpack(peaks)) > 0 then
-                addons[addonName] = { sum = sums, peak = peaks };
+            -- idle addons get an empty series while a keystone is open
+            if next(bins.sum[addonName]) or next(bins.peak[addonName]) then
+                local sums = self:ToSavedValues(bins.sum[addonName], numBins, US_PER_MS);
+                local peaks = self:ToSavedValues(bins.peak[addonName], numBins, US_PER_MS);
+                -- values that round to 0, the number of bins might be significant for long keys
+                for bin = 1, numBins do
+                    if sums[bin] > 0 or peaks[bin] > 0 then
+                        addons[addonName] = { sum = sums, peak = peaks };
+                        break;
+                    end
+                end
             end
         until debugprofilestop() > stopAt;
 
@@ -1671,6 +1725,41 @@ function Data:EncodeSnapshotGraph(snapshot, bins)
     end
     bins.encodeStep = step;
     DelayedQueue:Add(DelayedQueue.Priority.Save, snapshot, true, 'EncodeGraph', step);
+end
+
+--- Encodes the Selection Total of a finished snapshot graph into snapshot.graphSelection, separate from the graph, so a new selection doesn't encode the whole graph again
+--- @param snapshot NAP_Snapshot
+--- @param bins NAP_GraphBins # finished snapshot bins, with a finished Selection Total
+function Data:EncodeSnapshotSelection(snapshot, bins)
+    local function step()
+        bins.selectionEncodeStep = nil;
+        local selection, peaks = bins.selection, bins.peak[SELECTION_TOTAL_KEY];
+        if not selection or not peaks or bins.selectionPending then return true; end -- replaced meanwhile
+
+        --- @type NAP_SavedGraphSelection
+        local saved = { addons = selection, peak = self:ToSavedValues(peaks, bins.lastBin + 1, US_PER_MS) };
+        local encoded = C_EncodingUtil.CompressString(C_EncodingUtil.SerializeCBOR(saved), Enum.CompressionMethod.Deflate);
+        snapshot.graphSelection = encoded;
+        bins.savedSelectionKey = bins.selectionKey;
+
+        return true;
+    end
+    bins.selectionEncodeStep = step;
+    DelayedQueue:Add(DelayedQueue.Priority.Save, snapshot, true, 'EncodeSelection', step);
+end
+
+--- @param snapshot NAP_Snapshot
+--- @return NAP_SavedGraphSelection? # nil if there is none, or it can't be read
+function Data:DeserializeSnapshotSelection(snapshot)
+    local encoded = snapshot.graphSelection;
+    if not encoded then return nil; end
+    local ok, serialized = pcall(C_EncodingUtil.DecompressString, encoded, Enum.CompressionMethod.Deflate);
+    if not ok or type(serialized) ~= 'string' then return nil; end
+    local saved;
+    ok, saved = pcall(C_EncodingUtil.DeserializeCBOR, serialized);
+    if not ok or type(saved) ~= 'table' or type(saved.addons) ~= 'table' then return nil; end
+
+    return saved;
 end
 
 --- @param snapshot NAP_Snapshot
@@ -1707,7 +1796,11 @@ function Data:DeserializeSnapshotGraph(snapshot)
             bins.peak[addonName] = self:FromSavedValues(series.peak, US_PER_MS);
         end
     end
-    local selection = saved.selection;
+    local selection = self:DeserializeSnapshotSelection(snapshot);
+    if not selection then
+        snapshot.graphSelection = nil; -- unreadable, don't try again
+        selection = saved.selection; -- saved within the graph before
+    end
     if type(selection) == 'table' and type(selection.addons) == 'table' then
         bins.selection = selection.addons;
         bins.selectionKey = self:GetGraphSelectionKey(selection.addons);
@@ -1745,7 +1838,7 @@ function Data:GetSnapshotGraph(snapshot)
         NAP.snapshotGraphs[snapshot] = bins;
     else
         -- unreadable, don't try again
-        snapshot.graph = nil;
+        snapshot.graph, snapshot.graphSelection = nil, nil;
     end
 
     return bins;
@@ -1762,12 +1855,20 @@ function Data:SaveSnapshotGraphs()
         for _, entry in ipairs(collection) do
             local snapshot = entry.snapshot;
             local bins = NAP.snapshotGraphs[snapshot];
-            -- a Selection Total that is still being added up is saved once it's done; until then, the saved one stays
-            if snapshot.isComplete and bins and not bins.isPending and not (bins.encodeStep and DelayedQueue:IsPending(bins.encodeStep))
-                and (not snapshot.graph or not bins.selectionPending and bins.savedSelectionKey ~= bins.selectionKey)
-            then
+            if snapshot.isComplete and bins and not bins.isPending then
                 --- @cast snapshot NAP_Snapshot
-                self:EncodeSnapshotGraph(snapshot, bins);
+                if not snapshot.graph and not (bins.encodeStep and DelayedQueue:IsPending(bins.encodeStep)) then
+                    self:EncodeSnapshotGraph(snapshot, bins);
+                end
+                -- a Selection Total that is still being added up is saved once it's done; until then, the saved one stays
+                if
+                    bins.selection
+                    and not bins.selectionPending
+                    and bins.savedSelectionKey ~= bins.selectionKey
+                    and not (bins.selectionEncodeStep and DelayedQueue:IsPending(bins.selectionEncodeStep))
+                then
+                    self:EncodeSnapshotSelection(snapshot, bins);
+                end
             end
         end
     end
@@ -1789,7 +1890,7 @@ function Data:PLAYER_LOGOUT()
         for _, persisted in pairs({ NAP.db.persistedEncounterSnapshots, NAP.db.persistedChallengeModeSnapshots }) do
             for _, collection in pairs(persisted) do
                 for _, entry in pairs(collection) do
-                    entry.snapshot.graph = nil;
+                    entry.snapshot.graph, entry.snapshot.graphSelection = nil, nil;
                 end
             end
         end
@@ -1858,12 +1959,16 @@ function Data:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
         -- only the Selection Total changes: add up the new selection over the frames that are already in the bins
         live.selection, live.selectionKey = selection, selectionKey;
         live.sum[SELECTION_TOTAL_KEY], live.peak[SELECTION_TOTAL_KEY] = nil, nil;
+        -- merged bins whose frames are purged by now aren't added up again, so they'd keep the old selection
+        for _, level in pairs(live.levels or NO_ADDONS) do
+            level.sum[SELECTION_TOTAL_KEY], level.peak[SELECTION_TOTAL_KEY] = nil, nil;
+        end
         live.selectionBucket = selection and buckets[1] or nil;
         live.selectionTickIndex = 0;
     end
     if not bucketPosition then
-        local numBins = math_min(MAX_POINTS, math_floor(timeRange / MIN_BIN_SECONDS));
-        local binSeconds = timeRange / numBins;
+        local binSeconds = self:GetGraphBinSeconds(timeRange);
+        local numBins = math_ceil(timeRange / binSeconds);
         --- @type NAP_GraphBins
         live = {
             binSeconds = binSeconds,
@@ -1954,6 +2059,18 @@ function Data:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
         live.frames[bin], live.frameTime[bin], live.intervals[bin], live.maxInterval[bin] = nil, nil, nil, nil;
         for addonName, sums in pairs(live.sum) do
             sums[bin], live.peak[addonName][bin] = nil, nil;
+        end
+    end
+    for factor, level in pairs(live.levels or NO_ADDONS) do
+        for levelBin = math_floor(pruneFrom / factor), math_floor(keepFrom / factor) - 1 do
+            level.computed[levelBin] = nil;
+            level.frames[levelBin], level.frameTime[levelBin], level.intervals[levelBin], level.maxInterval[levelBin] = nil, nil, nil, nil;
+            for _, sums in pairs(level.sum) do
+                sums[levelBin] = nil;
+            end
+            for _, peaks in pairs(level.peak) do
+                peaks[levelBin] = nil;
+            end
         end
     end
     live.prunedUntil = keepFrom;
@@ -2068,14 +2185,14 @@ function Data:GetGraphAddonTotal(bins, firstBin, lastBin)
     local sums, peaks = bins.sum[TOTAL_ADDON_METRICS_KEY] or {}, bins.peak[TOTAL_ADDON_METRICS_KEY] or {};
     if not builtExcluded then return sums, peaks, false; end
 
-    -- an excluded addon without data in these bins doesn't change the total
+    -- an excluded addon without data in these bins doesn't change the total; e.g. an idle one in a keystone, or merged bins skip it
     local excludedAddons = NAP.db.excludedAddons;
     local matches = true;
     for addonName in pairs(excludedAddons) do
-        if bins.sum[addonName] and not builtExcluded[addonName] then matches = false; end
+        if bins.sum[addonName] and next(bins.sum[addonName]) and not builtExcluded[addonName] then matches = false; end
     end
     for addonName in pairs(builtExcluded) do
-        if bins.sum[addonName] and not excludedAddons[addonName] then matches = false; end
+        if bins.sum[addonName] and next(bins.sum[addonName]) and not excludedAddons[addonName] then matches = false; end
     end
     if matches then return sums, peaks, false; end
 
@@ -2105,4 +2222,222 @@ function Data:GetGraphAddonTotal(bins, firstBin, lastBin)
     end
 
     return newSums, newPeaks, true;
+end
+
+--- The bins to draw: the bins merged by a power of two, so the range has at most MAX_POINTS of them.
+--- The range is merged now, the rest of the extent over the next frames, outwards from it, so panning and zooming out at this level are ready.
+--- @param bins NAP_GraphBins
+--- @param firstBin number # the bins to show
+--- @param lastBin number
+--- @param extentFirst number # the bins that can be shown at this level, e.g. the whole snapshot
+--- @param extentLast number
+--- @param wholeOnly boolean # leave out merged bins that are partly outside the range, e.g. an incomplete live bin
+--- @param isDeferred boolean? # merge the range over the next frames too
+--- @return NAP_GraphBins view # bins itself when they're few enough
+--- @return number firstBin # in the view
+--- @return number lastBin
+function Data:GetGraphView(bins, firstBin, lastBin, extentFirst, extentLast, wholeOnly, isDeferred)
+    local factor = 1;
+    while (lastBin - firstBin + 1) / factor > MAX_POINTS do
+        factor = factor * 2;
+    end
+    self:InvalidateGraphLevels(bins);
+    if factor == 1 then return bins, firstBin, lastBin; end
+
+    local level = self:GetGraphLevel(bins, factor);
+    local viewFirst, viewLast, levelFirst, levelLast;
+    if wholeOnly then
+        viewFirst, viewLast = math_ceil(firstBin / factor), math_floor((lastBin + 1) / factor) - 1;
+        levelFirst, levelLast = math_ceil(extentFirst / factor), math_floor((extentLast + 1) / factor) - 1;
+    else
+        viewFirst, viewLast = math_floor(firstBin / factor), math_floor(lastBin / factor);
+        levelFirst, levelLast = math_floor(extentFirst / factor), math_floor(extentLast / factor);
+    end
+    if not isDeferred then
+        self:MergeGraphLevelBins(bins, level, viewFirst, viewLast);
+        if viewFirst <= levelFirst and viewLast >= levelLast then -- the whole extent is shown; no other job is replaced
+            level.filledFirst, level.filledLast = levelFirst, levelLast;
+        end
+    end
+    self:FillGraphLevel(bins, level, viewFirst, levelFirst, levelLast);
+
+    return level, viewFirst, viewLast;
+end
+
+--- @param bins NAP_GraphBins
+--- @param factor number # a power of two
+--- @return NAP_GraphBins level # bins merged by factor; only the bins in level.computed hold their values
+function Data:GetGraphLevel(bins, factor)
+    bins.levels = bins.levels or {};
+    local level = bins.levels[factor];
+    if not level then
+        --- @type NAP_GraphBins
+        level = {
+            binSeconds = bins.binSeconds * factor,
+            origin = bins.origin,
+            minTimestamp = bins.minTimestamp,
+            maxTimestamp = bins.maxTimestamp,
+            factor = factor,
+            computed = {},
+            version = 0,
+            frames = {},
+            frameTime = {},
+            intervals = {},
+            maxInterval = {},
+            sum = {},
+            peak = {},
+        };
+        bins.levels[factor] = level;
+    end
+    level.titles, level.excludedAddons = bins.titles, bins.excludedAddons;
+
+    return level;
+end
+
+--- Forgets the merged bins whose bins got new frames since they were merged
+--- @param bins NAP_GraphBins
+function Data:InvalidateGraphLevels(bins)
+    local dirtyFrom, dirtyTo = bins.dirtyFrom, bins.dirtyTo;
+    local selectionFrom, selectionTo = bins.selectionDirtyFrom, bins.selectionDirtyTo;
+    if not bins.levels or not (dirtyFrom and dirtyTo) and not (selectionFrom and selectionTo) then return; end
+    bins.dirtyFrom, bins.dirtyTo, bins.selectionDirtyFrom, bins.selectionDirtyTo = nil, nil, nil, nil;
+
+    for factor, level in pairs(bins.levels) do
+        local computed = level.computed;
+        if dirtyFrom and dirtyTo then
+            for levelBin = math_floor(dirtyFrom / factor), math_floor(dirtyTo / factor) do
+                computed[levelBin] = nil;
+            end
+            level.version = level.version + 1;
+            level.filledFirst, level.filledLast = nil, nil;
+        end
+        -- e.g. a Selection Total that was replaced
+        for key in pairs(level.sum) do
+            if not bins.sum[key] then level.sum[key] = nil; end
+        end
+        for key in pairs(level.peak) do
+            if not bins.peak[key] then level.peak[key] = nil; end
+        end
+        -- a new Selection Total only changes its own series; merging every addon again would take far longer
+        local sums, peaks = bins.sum[SELECTION_TOTAL_KEY], bins.peak[SELECTION_TOTAL_KEY];
+        if selectionFrom and selectionTo and sums and peaks then
+            local levelBins = {};
+            for levelBin = math_floor(selectionFrom / factor), math_floor(selectionTo / factor) do
+                if computed[levelBin] then
+                    t_insert(levelBins, levelBin);
+                end
+            end
+            level.sum[SELECTION_TOTAL_KEY] = level.sum[SELECTION_TOTAL_KEY] or {};
+            level.peak[SELECTION_TOTAL_KEY] = level.peak[SELECTION_TOTAL_KEY] or {};
+            self:MergeIntoLevel(sums, level.sum[SELECTION_TOTAL_KEY], levelBins, factor, false);
+            self:MergeIntoLevel(peaks, level.peak[SELECTION_TOTAL_KEY], levelBins, factor, true);
+        end
+    end
+end
+
+--- Merges the level bins from fromBin to toBin that aren't merged yet
+--- @param bins NAP_GraphBins
+--- @param level NAP_GraphBins
+--- @param fromBin number
+--- @param toBin number
+function Data:MergeGraphLevelBins(bins, level, fromBin, toBin)
+    local computed = level.computed;
+    local levelBins = {};
+    for levelBin = fromBin, toBin do
+        if not computed[levelBin] then
+            t_insert(levelBins, levelBin);
+            computed[levelBin] = true;
+        end
+    end
+    if not levelBins[1] then return; end
+
+    local factor = level.factor;
+    self:MergeIntoLevel(bins.frames, level.frames, levelBins, factor, false);
+    self:MergeIntoLevel(bins.frameTime, level.frameTime, levelBins, factor, false);
+    self:MergeIntoLevel(bins.intervals, level.intervals, levelBins, factor, false);
+    self:MergeIntoLevel(bins.maxInterval, level.maxInterval, levelBins, factor, true);
+    -- idle addons have empty series while a keystone is open, or live; a series that was merged before may have been emptied.
+    -- An addon's sums and peaks are merged together, as users expect both: a saved one's peaks can round to 0 while its sums don't
+    for key, sums in pairs(bins.sum) do
+        local peaks = bins.peak[key];
+        if level.sum[key] or next(sums) or peaks and next(peaks) then
+            level.sum[key] = level.sum[key] or {};
+            self:MergeIntoLevel(sums, level.sum[key], levelBins, factor, false);
+            if peaks then
+                level.peak[key] = level.peak[key] or {};
+                self:MergeIntoLevel(peaks, level.peak[key], levelBins, factor, true);
+            end
+        end
+    end
+    -- a saved Selection Total has only peaks
+    for key, peaks in pairs(bins.peak) do
+        if not bins.sum[key] and (level.peak[key] or next(peaks)) then
+            level.peak[key] = level.peak[key] or {};
+            self:MergeIntoLevel(peaks, level.peak[key], levelBins, factor, true);
+        end
+    end
+end
+
+--- Merges the level bins from levelFirst to levelLast over the next frames, starting at fromBin and going outwards
+--- @param bins NAP_GraphBins
+--- @param level NAP_GraphBins
+--- @param fromBin number
+--- @param levelFirst number
+--- @param levelLast number
+function Data:FillGraphLevel(bins, level, fromBin, levelFirst, levelLast)
+    if level.filledFirst == levelFirst and level.filledLast == levelLast then return; end
+    local job = bins.levelJob;
+    if job and job.level == level and job.first == levelFirst and job.last == levelLast and job.version == level.version then return; end
+
+    job = {
+        level = level,
+        first = levelFirst,
+        last = levelLast,
+        version = level.version or 0,
+        left = math_min(fromBin, levelLast + 1) - 1,
+        right = math_max(fromBin, levelFirst),
+    };
+    bins.levelJob = job;
+    -- what is shown is merged already, so it isn't tied to a snapshot: logout doesn't finish it
+    DelayedQueue:Add(DelayedQueue.Priority.Shown, nil, true, 'LevelFill', function(stopAt)
+        return self:RunGraphLevelJob(bins, job, stopAt);
+    end, function()
+        if bins.levelJob == job then
+            bins.levelJob = nil; -- what's left is merged when shown
+        end
+    end);
+end
+
+--- One step of FillGraphLevel
+--- @param bins NAP_GraphBins
+--- @param job NAP_GraphLevelJob
+--- @param stopAt number
+--- @return boolean isDone
+function Data:RunGraphLevelJob(bins, job, stopAt)
+    if bins.levelJob ~= job then return true; end -- another level, or another extent
+
+    local level, first, last = job.level, job.first, job.last;
+    local chunk = math_max(1, math_floor(LEVEL_BINS_PER_STEP / level.factor));
+    repeat
+        if job.left < first and job.right > last then
+            bins.levelJob = nil;
+            if job.version == level.version then -- nothing changed meanwhile
+                level.filledFirst, level.filledLast = first, last;
+            end
+
+            return true;
+        end
+        if job.right <= last then
+            local toBin = math_min(last, job.right + chunk - 1);
+            self:MergeGraphLevelBins(bins, level, job.right, toBin);
+            job.right = toBin + 1;
+        end
+        if job.left >= first then
+            local fromBin = math_max(first, job.left - chunk + 1);
+            self:MergeGraphLevelBins(bins, level, fromBin, job.left);
+            job.left = fromBin - 1;
+        end
+    until debugprofilestop() > stopAt;
+
+    return false;
 end

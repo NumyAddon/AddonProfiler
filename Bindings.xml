@@ -5,4 +5,7 @@
     <Binding name="Addon Profiler: Toggle Logging" category="ADDONS">
         SlashCmdList['NUMY_ADDON_PROFILER']("toggle")
     </Binding>
+    <Binding name="Addon Profiler: Toggle Graph" category="ADDONS">
+        SlashCmdList['NUMY_ADDON_PROFILER']("graph")
+    </Binding>
 </Bindings>

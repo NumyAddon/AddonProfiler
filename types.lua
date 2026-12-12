@@ -44,7 +44,6 @@
 --- @field startTime number
 --- @field startTotal table<string, number> # addonName -> ms; empty table if in passive mode
 --- @field peakTime table<string, number> # addonName -> ms
---- @field bucketStartTick number # 0 if not in active mode
 
 --- @class NAP_Snapshot: NAP_PartialSnapshot
 --- @field isComplete true
@@ -56,14 +55,24 @@
 --- @field bossAvg table<string, number> # addonName -> ms
 --- @field recentAvg table<string, number> # addonName -> ms
 --- @field peakTime table<string, number> # addonName -> ms
+--- @field graph string? # saved here by older versions; moved to the entry on login
+--- @field graphSelection string? # saved here by older versions; moved to the entry on login
 
 --- @class NAP_SnapshotCollection
---- @field snapshot NAP_Snapshot|NAP_PartialSnapshot
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot|string # a string once encoded for the saved variables; read it with Data:GetEntrySnapshot
+--- @field graph string? # persisted snapshots only: NAP_SavedSnapshotGraph as Deflate-compressed CBOR; set once the graph is finished
+--- @field graphSelection string? # persisted snapshots only: NAP_SavedGraphSelection as Deflate-compressed CBOR; the Selection Total of graph, saved apart so a new one is quick to save
 
 --- @class NAP_CombatSnapshot: NAP_SnapshotCollection
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot # never saved
 
 --- @class NAP_PersistableSnapshotCollection: NAP_SnapshotCollection
 --- @field isCurrentSession boolean
+
+--- A finished snapshot as saved in NAP_SnapshotCollection.snapshot, as Deflate-compressed CBOR
+--- @class NAP_SavedSnapshot
+--- @field format number
+--- @field snapshot NAP_Snapshot
 
 --- @class NAP_ChallengeModeSnapshot: NAP_PersistableSnapshotCollection
 --- @field mapID number
@@ -83,8 +92,251 @@
 --- @field justifyLeft boolean? # defaults to false
 --- @field title string
 --- @field width number
---- @field textFormatter (fun(number): string)|(fun(string): string)
+--- @field textFormatter (fun(self: NAP_ProfilerFrame, value: number): string)|(fun(self: NAP_ProfilerFrame, value: string): string) # a profilerFrame:Format* method
 --- @field textFunc nil|fun(NAP_ElementData): string|number # either textKey or textFunc must be defined
 --- @field textKey nil|string # either textKey or textFunc must be defined
 --- @field tooltip nil|string
 --- @field sortMethods {[-1]: fun(NAP_ElementData, NAP_ElementData): boolean, [1]: fun(NAP_ElementData, NAP_ElementData): boolean}
+
+--- A row of the profiler list; see ProfilerFrame.lua
+--- @class NAP_RowMixin: BUTTON
+--- @field BG Texture?
+--- @field columnPool ObjectPool<FontString>
+--- @field initialized boolean
+--- @field GetElementData fun(self): NAP_ElementData
+
+--- @class NAP_PendingStep
+--- @field step fun(stopAt: number): boolean
+--- @field label string # names it in the function profiler
+--- @field snapshot NAP_Snapshot|NAP_PartialSnapshot|nil # whose data the step adds to; nil for work that is never saved
+--- @field isGraphWork boolean # only saved when graph data is persisted
+--- @field onError fun()? # called when the step errors, and is dropped
+
+--- Frames of a bucket to add to graph bins
+--- @class NAP_TickRange
+--- @field bucket NAP_Bucket
+--- @field fromIndex number
+--- @field toIndex number
+--- @field tickBins table<number, number>? # [tickIndex] = bin, once the frame data is added
+--- @field firstTick number? # the first and last frame that weren't skipped, once the frame data is added
+--- @field lastTick number?
+
+--- The addons of a bucket, and the graph bins they're added to; lists by index
+--- @class NAP_TickSeries
+--- @field bins NAP_GraphBins # whose merged bins are redone where these are added
+--- @field isSelectionOnly boolean # only the Selection Total; its merged bins are redone on their own
+--- @field lastTicks table<number, number>[] # [tickIndex] = ms
+--- @field sums table<number, number>[] # [bin] = ms
+--- @field peaks table<number, number>[]
+--- @field total table<number, number>? # the Addon Total's lastTicks
+--- @field totalSums table<number, number>?
+--- @field totalPeaks table<number, number>?
+--- @field excluded table<number, number>[]? # lastTicks subtracted from the total
+--- @field realSums table<number, number>? # the total including the excluded addons
+--- @field realPeaks table<number, number>?
+--- @field selection table<number, number>[]? # lastTicks added up for the Selection Total
+--- @field selectionSums table<number, number>?
+--- @field selectionPeaks table<number, number>?
+
+--- Per-bin sums of the frame data of a time range, used by the graph window
+--- @class NAP_GraphBins
+--- @field binSeconds number
+--- @field numBins number? # live bins only
+--- @field origin number # timestamp of bin 0
+--- @field minTimestamp number # frames before this are skipped
+--- @field maxTimestamp number # frames after this are skipped
+--- @field firstBin number? # snapshot bins only
+--- @field lastBin number? # snapshot bins only; later frames are added to this bin
+--- @field frames table<number, number> # bin -> number of frames
+--- @field frameTime table<number, number> # bin -> seconds between consecutive frames
+--- @field intervals table<number, number> # bin -> number of intervals in frameTime
+--- @field maxInterval table<number, number> # bin -> seconds of the slowest frame
+--- @field sum table<string, table<number, number>> # addonName -> {bin -> ms}
+--- @field peak table<string, table<number, number>> # addonName -> {bin -> ms}
+--- @field lastTimestamp number? # timestamp of the last counted frame
+--- @field isPending boolean? # snapshot bins that are still being built
+--- @field excludedAddons table<string, true>? # snapshot bins only; the excluded addons when they were built
+--- @field titles table<string, string>? # snapshot bins only; addonName -> title, for addons that are disabled or removed later
+--- @field buckets NAP_Bucket[]? # live bins only; the buckets table they were built from
+--- @field bucket NAP_Bucket? # live bins only; the last bucket that was processed
+--- @field tickIndex number? # live bins only; the last tick that was processed in that bucket
+--- @field prunedUntil number? # live bins only
+--- @field selection string[]? # the addons added up frame by frame into the Selection Total
+--- @field selectionKey string? # GetGraphSelectionKey of selection
+--- @field selectionPending boolean? # snapshot bins whose Selection Total is still being added up
+--- @field selectionJob table? # snapshot bins only; identifies the running BuildGraphSelection
+--- @field selectionUnavailable boolean? # snapshot bins whose frames are no longer in memory, or that were read from the saved variables
+--- @field encodeStep (fun(stopAt: number): boolean)? # snapshot bins only; the step that encodes them into snapshot.graph
+--- @field savedSelectionKey string? # snapshot bins only; selectionKey of the Selection Total in snapshot.graphSelection
+--- @field selectionEncodeStep (fun(stopAt: number): boolean)? # snapshot bins only; the step that encodes the Selection Total into snapshot.graphSelection
+--- @field selectionBucket NAP_Bucket? # live bins only; where a new selection is being added up, until it caught up
+--- @field selectionTickIndex number? # live bins only; the last frame of selectionBucket that was added up
+--- @field usage table<string, number>? # live bins only; addonName -> ms in the completed bins in view, excluded addons included; nil while catching up
+--- @field usageBinCounts table<string, number>? # live bins only; addonName -> how many bins with CPU time usage adds up
+--- @field usageFirstBin number? # live bins only; the bins in view that usage covers
+--- @field usageLastBin number?
+--- @field levels table<number, NAP_GraphBins>? # factor -> these bins merged by that power of two, for zoom levels with at most MAX_POINTS bins shown
+--- @field dirtyFrom number? # the first bin that got frames since the levels were last checked
+--- @field dirtyTo number? # the last bin that got frames since the levels were last checked
+--- @field selectionDirtyFrom number? # like dirtyFrom, for bins that only got Selection Total frames
+--- @field selectionDirtyTo number?
+--- @field levelJob NAP_GraphLevelJob? # the level being merged over frames
+--- @field factor number? # levels only; bins per merged bin
+--- @field computed table<number, true>? # levels only; the merged bins that hold their values
+--- @field version number? # levels only; changes when merged bins are forgotten because their bins got frames
+--- @field filledFirst number? # levels only; the extent that is fully merged
+--- @field filledLast number? # levels only
+
+--- @class NAP_GraphLevelJob
+--- @field level NAP_GraphBins
+--- @field first number # the extent to merge, in level bins
+--- @field last number
+--- @field version number # level.version when it started
+--- @field left number # the next level bin to merge on the left, going down
+--- @field right number # the next level bin to merge on the right, going up
+
+--- A snapshot's graph bins as saved; each list has numBins whole numbers, index 1 is bin 0, 0 for bins without a value
+--- @class NAP_SavedSnapshotGraph
+--- @field format number
+--- @field binSeconds number
+--- @field numBins number
+--- @field excludedAddons string[]
+--- @field titles table<string, string> # addonName -> title with the version at the time
+--- @field frames number[]
+--- @field frameTime number[] # microseconds
+--- @field intervals number[]
+--- @field maxInterval number[] # microseconds
+--- @field addons table<string, { sum: number[], peak: number[] }> # microseconds; includes the total without the excluded addons, and the real total
+--- @field selection NAP_SavedGraphSelection? # saved here before graphSelection; still read
+
+--- The Selection Total last added up frame by frame, for exact peaks after a reload
+--- @class NAP_SavedGraphSelection
+--- @field addons string[]
+--- @field peak number[] # microseconds, like NAP_SavedSnapshotGraph's lists
+
+--- @class NAP_GraphSeries
+--- @field key string # addonName, or a special key for the total or the framerate
+--- @field title string
+--- @field color number[]
+--- @field values table<number, number> # bin -> value; nil for bins without frames. On the Average & Peak graph, the averages
+--- @field peakValues table<number, number>? # Average & Peak graph only: bin -> peak
+--- @field peakColor number[]? # Average & Peak graph only: the colour of the peak line
+--- @field scale number? # set on every redraw: plain FPS values are scaled onto the ms axis
+
+--- What the graph window currently shows, for the hover tooltip
+--- @class NAP_GraphRendered
+--- @field series NAP_GraphSeries[]
+--- @field bins NAP_GraphBins
+--- @field firstBin number # the first plotted bin; later than fullFirstBin while zoomed
+--- @field lastBin number
+--- @field fullFirstBin number # the whole range, without the zoom
+--- @field fullLastBin number
+--- @field view NAP_GraphBins # what's plotted: bins, or bins merged into a zoom level; the series, totals and xOfBin are in its bins
+--- @field viewFirst number
+--- @field viewLast number
+--- @field xOffset number # seconds since the bins' origin at x = 0: the end of a live range, 0 for a snapshot
+--- @field now number # GetTime() the live graph was drawn at
+--- @field xOfBin fun(bin: number): number
+--- @field xMin number
+--- @field xMax number
+--- @field timeText fun(bin: number): string
+--- @field budgetText string? # the frame budget or FPS target line
+--- @field note string?
+--- @field addonKeys string[] # the addon lines
+--- @field layoutKey string # what the lines are of; a live redraw with the same key only adds the new bins
+--- @field binMax table<number, number> # bin -> the highest value on the Y axis over every line
+--- @field binMaxFps table<number, number> # bin -> the highest plain FPS
+--- @field selectionSums table<number, number>? # bin -> ms
+--- @field selectionEstimatePeaks table<number, number>? # bin -> ms; the upper bound, kept for the next live redraw
+--- @field selectionPeaks table<number, number>? # bin -> ms; exact, or an upper bound when selectionNote is set
+--- @field selectionNote string? # why the Selection Total peaks are an upper bound
+--- @field selectionPeaksAreEstimate boolean? # the Selection Total peaks are an upper bound
+--- @field totalSums table<number, number> # the Addon Total for the current exclusions
+--- @field totalPeaks table<number, number>
+
+--- A handle of the graph's timeline, or the zoomed part between them, being dragged
+--- @class NAP_GraphTimelineDrag
+--- @field kind string # 'start', 'end' or 'pan'
+--- @field startTime number # GetTime() based; where the dragged selection is now, not snapped to bins
+--- @field endTime number
+--- @field grabTime number # the time under the cursor when the drag started
+--- @field grabStartTime number # startTime when the drag started
+--- @field grabEndTime number # endTime when the drag started
+--- @field appliedAt number # GetTime() of the last zoom to the selection
+--- @field isChanged boolean # the selection moved since then
+
+--- @class NAP_GraphLegendEntry
+--- @field key string
+--- @field title string
+--- @field color number[]?
+--- @field isShown boolean # the line is in the graph, or for the totals, framerate and budget: the setting is on
+--- @field isAddon boolean
+--- @field warning string?
+
+--- See LineGraph.lua
+--- @class NAP_LineGraph
+--- @field gridColor number[]? # nil draws no grid and no Y labels
+--- @field gridLines Line[]
+--- @field gridLineCount number # of gridLines, shown
+--- @field yLabels FontString[]
+--- @field yLabelCount number # of yLabels, shown
+--- @field TextFrame Frame # holds the y values, above the lines
+--- @field paths NAP_LineGraphPath[] # as last drawn
+--- @field pathsById table<string, NAP_LineGraphPath> # [path id] as last drawn; the id is the key, with a suffix for a peak line
+--- @field pathFrames table<string, NAP_LineGraphPathFrame> # [path id]; kept for paths that come back
+--- @field view NAP_LineGraphDrawnView?
+--- @field baseBin number # the bin at x 0 of the path frames; a full Draw sets it to its firstBin
+--- @field highlightKey string? # the key asked for with SetHighlight
+--- @field appliedHighlight string? # the key SetHighlight last applied; nil when every path is shown as it is
+--- @field ScrollAnchor Frame # the paths with values are anchored to it, so scrolling moves one frame
+
+--- One line of a LineGraph
+--- @class NAP_LineGraphPath
+--- @field key string # what the path belongs to, e.g. an addon; highlighting a key dims the other paths
+--- @field color number[]
+--- @field values table<number, number>? # bin -> value; bins without a value are skipped, and a long run of them breaks the line
+--- @field scale number? # values are multiplied by it
+--- @field y number? # a horizontal line across the whole graph at this value, instead of values
+--- @field isPeak boolean? # drawn below the other paths
+--- @field frame NAP_LineGraphPathFrame? # set by Draw: holds the path's lines
+
+--- What LineGraph:Draw shows
+--- @class NAP_LineGraphView
+--- @field firstBin number
+--- @field lastBin number
+--- @field binSeconds number
+--- @field xMin number # the x axis; a bin's point is where it ends, at (bin + 1) * binSeconds + xOffset
+--- @field xMax number
+--- @field xOffset number
+--- @field yMax number # the y axis starts at 0
+--- @field xGrid number
+--- @field yGrid number
+
+--- A view as Draw completes it
+--- @class NAP_LineGraphDrawnView: NAP_LineGraphView
+--- @field width number
+--- @field height number
+--- @field pxPerBin number
+--- @field pxPerY number
+--- @field maxGapBins number
+--- @field dashHalfWidth number
+
+--- One segment of a path
+--- @class NAP_LineGraphLine: Line
+--- @field toBin number # the last bin it shows
+--- @field isShown boolean
+
+--- A path's lines, and where its last point is, so more bins can be added to it
+--- @class NAP_LineGraphPathFrame: Frame
+--- @field lines table<number, NAP_LineGraphLine> # oldest first, from index head to tail; the ones before head are gone
+--- @field head number
+--- @field tail number
+--- @field free NAP_LineGraphLine[]
+--- @field lastLine NAP_LineGraphLine?
+--- @field lastValueBin number?
+--- @field lastX number # where the last point is; only means something while lastValueBin is set
+--- @field lastY number
+--- @field isDash boolean # lastLine is the dash of a lone point
+--- @field isFlat boolean # lastLine is horizontal, so the next point at the same height extends it
+--- @field Clip Frame # the path's own clipping frame, its parent; shown while the path is drawn
+--- @field anchor Frame? # what it's anchored to: the graph for a horizontal line, otherwise ScrollAnchor

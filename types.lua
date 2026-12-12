@@ -104,7 +104,6 @@
 --- @field tickBins table<number, number>? # [tickIndex] = bin, once the frame data is added
 --- @field firstTick number? # the first and last frame that weren't skipped, once the frame data is added
 --- @field lastTick number?
---- @field series NAP_TickSeries? # while its addons are being added
 
 --- The addons of a bucket, and the graph bins they're added to; lists by index
 --- @class NAP_TickSeries
@@ -153,6 +152,10 @@
 --- @field savedSelectionKey string? # snapshot bins only; selectionKey of the Selection Total in snapshot.graph
 --- @field selectionBucket NAP_Bucket? # live bins only; where a new selection is being added up, until it caught up
 --- @field selectionTickIndex number? # live bins only; the last frame of selectionBucket that was added up
+--- @field usage table<string, number>? # live bins only; addonName -> ms in the completed bins in view, excluded addons included; nil while catching up
+--- @field usageBinCounts table<string, number>? # live bins only; addonName -> how many bins with CPU time usage adds up
+--- @field usageFirstBin number? # live bins only; the bins in view that usage covers
+--- @field usageLastBin number?
 
 --- A snapshot's graph bins as saved; each list has numBins whole numbers, index 1 is bin 0, 0 for bins without a value
 --- @class NAP_SavedSnapshotGraph
@@ -175,7 +178,7 @@
 --- @field values table<number, number> # bin -> value; nil for bins without frames. On the Average & Peak graph, the averages
 --- @field peakValues table<number, number>? # Average & Peak graph only: bin -> peak
 --- @field peakColor number[]? # Average & Peak graph only: the colour of the peak line
---- @field scale number? # temporary: plain FPS values are scaled onto the ms axis
+--- @field scale number? # set on every redraw: plain FPS values are scaled onto the ms axis
 
 --- What the graph window currently shows, for the hover tooltip
 --- @class NAP_GraphRendered
@@ -189,10 +192,12 @@
 --- @field timeText fun(bin: number): string
 --- @field budgetText string? # the frame budget or FPS target line
 --- @field note string?
---- @field lines { key: string, color: number[], points: number[][] }[] # in drawing order
---- @field drawnKeys table<string, true> # the keys with at least one line
 --- @field addonKeys string[] # the addon lines
+--- @field layoutKey string # what the lines are of; a live redraw with the same key only adds the new bins
+--- @field binMax table<number, number> # bin -> the highest value on the Y axis over every line
+--- @field binMaxFps table<number, number> # bin -> the highest plain FPS
 --- @field selectionSums table<number, number>? # bin -> ms
+--- @field selectionEstimatePeaks table<number, number>? # bin -> ms; the upper bound, kept for the next live redraw
 --- @field selectionPeaks table<number, number>? # bin -> ms; exact, or an upper bound when selectionNote is set
 --- @field selectionNote string? # why the Selection Total peaks are an upper bound
 --- @field selectionPeaksAreEstimate boolean? # the Selection Total peaks are an upper bound
@@ -206,3 +211,71 @@
 --- @field isShown boolean # the line is in the graph, or for the totals, framerate and budget: the setting is on
 --- @field isAddon boolean
 --- @field warning string?
+
+--- See LineGraph.lua
+--- @class NAP_LineGraph
+--- @field gridColor number[]
+--- @field gridLines Line[]
+--- @field gridLineCount number # of gridLines, shown
+--- @field yLabels FontString[]
+--- @field yLabelCount number # of yLabels, shown
+--- @field TextFrame Frame # holds the y values, above the lines
+--- @field paths NAP_LineGraphPath[] # as last drawn
+--- @field pathsById table<string, NAP_LineGraphPath> # [path id] as last drawn; the id is the key, with a suffix for a peak line
+--- @field pathFrames table<string, NAP_LineGraphPathFrame> # [path id]; kept for paths that come back
+--- @field view NAP_LineGraphDrawnView?
+--- @field baseBin number # the bin at x 0 of the path frames; a full Draw sets it to its firstBin
+--- @field highlightKey string? # the key asked for with SetHighlight
+--- @field appliedHighlight string? # the key SetHighlight last applied; nil when every path is shown as it is
+--- @field ScrollAnchor Frame # the paths with values are anchored to it, so scrolling moves one frame
+
+--- One line of a LineGraph
+--- @class NAP_LineGraphPath
+--- @field key string # what the path belongs to, e.g. an addon; highlighting a key dims the other paths
+--- @field color number[]
+--- @field values table<number, number>? # bin -> value; bins without a value are skipped, and a long run of them breaks the line
+--- @field scale number? # values are multiplied by it
+--- @field y number? # a horizontal line across the whole graph at this value, instead of values
+--- @field isPeak boolean? # drawn below the other paths
+--- @field frame NAP_LineGraphPathFrame? # set by Draw: holds the path's lines
+
+--- What LineGraph:Draw shows
+--- @class NAP_LineGraphView
+--- @field firstBin number
+--- @field lastBin number
+--- @field binSeconds number
+--- @field xMin number # the x axis; a bin's point is where it ends, at (bin + 1) * binSeconds + xOffset
+--- @field xMax number
+--- @field xOffset number
+--- @field yMax number # the y axis starts at 0
+--- @field xGrid number
+--- @field yGrid number
+
+--- A view as Draw completes it
+--- @class NAP_LineGraphDrawnView: NAP_LineGraphView
+--- @field width number
+--- @field height number
+--- @field pxPerBin number
+--- @field pxPerY number
+--- @field maxGapBins number
+--- @field dashHalfWidth number
+
+--- One segment of a path
+--- @class NAP_LineGraphLine: Line
+--- @field toBin number # the last bin it shows
+--- @field isShown boolean
+
+--- A path's lines, and where its last point is, so more bins can be added to it
+--- @class NAP_LineGraphPathFrame: Frame
+--- @field lines table<number, NAP_LineGraphLine> # oldest first, from index head to tail; the ones before head are gone
+--- @field head number
+--- @field tail number
+--- @field free NAP_LineGraphLine[]
+--- @field lastLine NAP_LineGraphLine?
+--- @field lastValueBin number?
+--- @field lastX number # where the last point is; only means something while lastValueBin is set
+--- @field lastY number
+--- @field isDash boolean # lastLine is the dash of a lone point
+--- @field isFlat boolean # lastLine is horizontal, so the next point at the same height extends it
+--- @field Clip Frame # the path's own clipping frame, its parent; shown while the path is drawn
+--- @field anchor Frame? # what it's anchored to: the graph for a horizontal line, otherwise ScrollAnchor

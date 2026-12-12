@@ -1,7 +1,5 @@
 local thisAddonName, NAP = ...;
 
-local LibGraph = LibStub('LibGraph-2.0');
-
 local math_floor = math.floor;
 local math_ceil = math.ceil;
 local math_max = math.max;
@@ -111,7 +109,6 @@ local BUDGET_COLOR = { 1, 0.25, 0.25, 0.8 };
 local BUDGET_SERIES_KEY = '\00budget\00';
 local SELECTION_TOTAL_KEY = NAP.GRAPH_SELECTION_TOTAL_KEY;
 local SELECTION_TOTAL_COLOR = { 1, 0.82, 0.5, 1 };
-local DIMMED_ALPHA = 0.2;
 local PEAK_LINE_ALPHA = 0.5;
 local WARNING_MARKUP = CreateSimpleTextureMarkup('Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew', 14, 14);
 local MANY_LINES_WARNING = 'More than %d addons make each redraw slower.';
@@ -119,6 +116,18 @@ local SELECTION_PENDING_NOTE = 'The peaks of the Selection Total are being added
 local SELECTION_ESTIMATE_NOTE = 'The frames of this fight are no longer in memory, so the peaks of the Selection Total are an estimate.';
 
 local X_GRID_STEPS = { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800 };
+--- @type number[][] # { axis top, gridline spacing }, per power of ten; 10 (spacing 2) comes after these
+local Y_AXIS_STEPS = {
+    { 1, 0.2 },
+    { 1.5, 0.5 },
+    { 2, 0.5 },
+    { 2.5, 0.5 },
+    { 3, 0.5 },
+    { 4, 1 },
+    { 5, 1 },
+    { 6, 1 },
+    { 8, 2 },
+};
 
 --- @param value number
 --- @return number niceMax
@@ -127,12 +136,10 @@ local function niceAxis(value)
     local exponent = math_floor(math.log10(value));
     local magnitude = 10 ^ exponent;
     local fraction = value / magnitude;
-    if fraction <= 1 then
-        return magnitude, magnitude / 5;
-    elseif fraction <= 2 then
-        return 2 * magnitude, magnitude / 2;
-    elseif fraction <= 5 then
-        return 5 * magnitude, magnitude;
+    for _, step in ipairs(Y_AXIS_STEPS) do
+        if fraction <= step[1] then
+            return step[1] * magnitude, step[2] * magnitude;
+        end
     end
 
     return 10 * magnitude, 2 * magnitude;
@@ -182,8 +189,10 @@ local state = {
     --- @type table<string, number> # [addonName] = index in SERIES_COLORS
     colorIndex = {},
     yMax = nil,
+    yGrid = nil,
     lastRenderedBin = nil,
     lastRedraw = 0,
+    isGraphDirty = false,
     isCatchingUp = false, -- the live bins are being rebuilt over several frames
     --- @type number? # GetTime() the live graph is held at
     pausedAt = nil,
@@ -191,8 +200,6 @@ local state = {
     pausedBuckets = nil,
     --- @type NAP_GraphRendered?
     rendered = nil,
-    --- @type string? # the line of the hovered legend entry
-    highlightKey = nil,
     --- @type string[]?
     liveSelection = nil,
     isSelectionRebuild = false,
@@ -202,8 +209,8 @@ local state = {
     --- @type table<string, number>? # key -> position of the legend as shown; kept while the cursor is on the legend
     legendOrder = nil,
     isLegendHeld = false,
-    --- @type string?
-    legendSignature = nil,
+    --- @type NAP_GraphLegendEntry[]? # what the legend list was last built from
+    legendBuiltEntries = nil,
 };
 graphFrame.state = state;
 
@@ -376,7 +383,7 @@ function NAP:InitGraphFrame()
         playButton:SetScript('OnMouseUp', function() playIcon:SetPoint('CENTER', 0, 0); end);
         playButton:SetScript('OnClick', function()
             graphFrame:SetPausedAt(not state.pausedAt and GetTime() or nil);
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
             if GameTooltip:IsOwned(playButton) then
                 playButton:GetScript('OnEnter')(playButton);
             end
@@ -409,7 +416,7 @@ function NAP:InitGraphFrame()
         end);
         refreshButton:SetScript('OnClick', function()
             graphFrame:SetPausedAt(GetTime());
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
         end);
         playButton:UpdateIcon();
     end
@@ -452,7 +459,7 @@ function NAP:InitGraphFrame()
 
             local budgetLine = rootDescription:CreateCheckbox('Show Budget Line', function() return self.db.graphShowBudgetLine; end, function()
                 self.db.graphShowBudgetLine = not self.db.graphShowBudgetLine;
-                graphFrame:Redraw(true);
+                graphFrame:DeferRedraw();
 
                 return MenuResponse.Refresh;
             end);
@@ -542,17 +549,13 @@ function NAP:InitGraphFrame()
     resizeButton:Init(graphFrame, MIN_FRAME_WIDTH, MIN_FRAME_HEIGHT);
     resizeButton:SetPoint('BOTTOMRIGHT', -4, 4);
 
-    local plot = LibGraph:CreateGraphLine('NumyAddonProfilerGraphFrame_Plot', graphFrame.Inset, 'TOPLEFT', 'TOPLEFT', 0, 0, 100, 100);
+    --- @type NAP_LineGraph
+    local plot = Mixin(CreateFrame('Frame', 'NumyAddonProfilerGraphFrame_Plot', graphFrame.Inset), NAP.LineGraphMixin);
     graphFrame.Plot = plot;
     do
-        plot:ClearAllPoints();
         plot:SetPoint('TOPLEFT', graphFrame.Inset, 'TOPLEFT', 6, -22);
         plot:SetPoint('BOTTOMRIGHT', graphFrame.Inset, 'BOTTOMRIGHT', -LEGEND_WIDTH, 20);
-        plot:SetAutoScale(false);
-        plot:SetAxisDrawing(false, false);
-        plot:SetYLabels(true, false);
-        plot:SetGridColor(GRID_COLOR);
-        plot:SetLineTexture('line'); -- avoids a string concatenation per segment
+        plot:OnLoad(GRID_COLOR);
     end
 
     local unitLabel = graphFrame.Inset:CreateFontString(nil, 'ARTWORK', 'GameFontNormalSmall');
@@ -588,7 +591,7 @@ function NAP:InitGraphFrame()
     end
 
     graphFrame.xLabelPool = CreateFontStringPool(graphFrame.Inset, 'ARTWORK', 0, 'GameFontHighlightSmall');
-    graphFrame.fpsLabelPool = CreateFontStringPool(graphFrame.Inset, 'ARTWORK', 0, 'GameFontDisableSmall');
+    graphFrame.fpsLabelPool = CreateFontStringPool(plot.TextFrame, 'OVERLAY', 0, 'GameFontDisableSmall');
 
     local legend = CreateFrame('Frame', nil, graphFrame.Inset);
     graphFrame.Legend = legend;
@@ -626,7 +629,7 @@ function NAP:InitGraphFrame()
     graphFrame.Hover = hover;
     do
         hover:SetAllPoints(plot);
-        hover:SetFrameLevel(plot:GetFrameLevel() + 5);
+        hover:SetFrameLevel(plot.TextFrame:GetFrameLevel() + 1);
         hover:SetMouseMotionEnabled(true);
         local cursorLine = hover:CreateTexture(nil, 'OVERLAY');
         cursorLine:SetColorTexture(1, 1, 1, 0.35);
@@ -661,7 +664,7 @@ function NAP:InitGraphFrame()
                 if GRAPH_TYPES[graphType].isCpuTime then
                     self.db.graphCpuTimeType = graphType;
                 end
-                graphFrame:Redraw(true);
+                graphFrame:DeferRedraw();
             end
             local cpuTime = rootDescription:CreateRadio(
                 'CPU Time',
@@ -781,14 +784,14 @@ function NAP:InitGraphFrame()
         local function isTotalSelected() return self.db.graphShowTotal; end
         local function toggleTotal()
             self.db.graphShowTotal = not self.db.graphShowTotal;
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
 
             return MenuResponse.Refresh;
         end
         local function isSelectionTotalSelected() return self.db.graphShowSelectionTotal; end
         local function toggleSelectionTotal()
             self.db.graphShowSelectionTotal = not self.db.graphShowSelectionTotal;
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
 
             return MenuResponse.Refresh;
         end
@@ -800,7 +803,7 @@ function NAP:InitGraphFrame()
             else
                 self.db.graphFramerateMode = mode;
             end
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
 
             return MenuResponse.Refresh;
         end
@@ -818,7 +821,7 @@ function NAP:InitGraphFrame()
             end
             self.db.graphAddonSelection = self.db.graphAddonSelection == selection and SELECTION_MANUAL or selection;
             state.lastAutoRank = 0;
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
 
             return MenuResponse.Refresh;
         end
@@ -829,7 +832,7 @@ function NAP:InitGraphFrame()
         local function toggleAddon(addonName)
             self.db.graphAddons[addonName] = not self.db.graphAddons[addonName] or nil;
             state.lastAutoRank = 0;
-            graphFrame:Redraw(true);
+            graphFrame:DeferRedraw();
 
             return MenuResponse.Refresh;
         end
@@ -856,7 +859,7 @@ function NAP:InitGraphFrame()
             local unpinAll = rootDescription:CreateButton('Unpin All', function()
                 wipe(self.db.graphAddons);
                 state.lastAutoRank = 0;
-                graphFrame:Redraw(true);
+                graphFrame:DeferRedraw();
 
                 return MenuResponse.Refresh;
             end);
@@ -892,7 +895,7 @@ function NAP:InitGraphFrame()
 
     graphFrame:SetScript('OnShow', function(frame)
         frame:UpdateRangeText();
-        frame:Redraw(true);
+        frame:Redraw(true); -- right away, rather than showing the lines of when it was hidden for a frame
     end);
     graphFrame:SetScript('OnHide', function()
         state.rendered = nil;
@@ -923,9 +926,13 @@ function NAP:InitGraphFrame()
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAddonUsage');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetAutoAddons');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateLegend');
-        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'DrawLines');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateXLabels');
         NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateHover');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'BuildSeries');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'UpdateFpsLabels');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'GraphFrame', graphFrame, 'GetLegendEntries');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'LineGraph', graphFrame.Plot, 'Draw');
+        NumyFunctionProfiler:WrapInPlace(thisAddonName, 'LineGraph', graphFrame.Plot, 'AddPathBins');
     end
 end
 
@@ -1114,7 +1121,7 @@ function graphFrame:Invalidate()
     state.live = nil;
     state.yMax = nil;
     state.lastAutoRank = 0;
-    self:Redraw(true);
+    self:DeferRedraw();
 end
 
 --- Builds the live bins from scratch, or adds the frames since the last update.
@@ -1179,10 +1186,16 @@ function graphFrame:GetMaxAddonLines()
     return MAX_SERIES * (NAP.db.graphType == GRAPH_TYPE_COMBINED and 0.5 or 1);
 end
 
+function graphFrame:DeferRedraw()
+    state.isGraphDirty = true;
+end
+
+--- DeferRedraw should generally be used instead
 --- @param force boolean? # redraw even if no new bin completed
 function graphFrame:Redraw(force)
     if not self:IsShown() then return; end
     state.lastRedraw = GetTime(); -- also throttles the early returns below
+    state.isGraphDirty = false;
     local now = self:GetNow();
     local graphType = NAP.db.graphType;
     local typeInfo = GRAPH_TYPES[graphType];
@@ -1293,44 +1306,246 @@ function graphFrame:Redraw(force)
     end
     local colors = assignColors(keys);
 
-    local totalSums, totalPeaks, isTotalEstimated = NAP:GetGraphAddonTotal(bins, firstBin, lastBin);
+    local totalSums, totalPeaks, isTotalEstimated = NAP:GetGraphAddonTotal(bins, firstBin - 1, lastBin); -- the plot's line starts a bin early
 
-    -- the Selection Total: the shown addons added up; their peaks only add up to an upper bound
-    local selectionSums, selectionPeaks, selectionNote, selectionPeaksAreEstimate;
+    -- a live graph that only moved on keeps the values and lines it has, and adds the new bins; any other change starts over.
+    -- The lines follow the addons' CPU time, so their order changes often; that doesn't change the lines themselves
+    local sortedKeys = CopyTable(keys, true);
+    table.sort(sortedKeys);
+    local layoutKey = ('%s|%s|%s|%s|%s'):format(
+        graphType, tostring(NAP.db.graphFramerateMode), tostring(isTotalEstimated), tostring(showSelectionTotal), table.concat(sortedKeys, '|')
+    );
+    local previous = state.rendered;
+    if
+        force
+        or not isLive
+        or not previous
+        or previous.bins ~= bins
+        or previous.layoutKey ~= layoutKey
+        or lastBin < previous.lastBin
+        or firstBin > previous.lastBin + 1
+    then
+        previous = nil;
+    end
+
+    local selectionSums, selectionEstimatePeaks, selectionPeaks, selectionNote, selectionPeaksAreEstimate;
     if showSelectionTotal then
-        selectionSums, selectionPeaks = {}, {};
-        for bin = firstBin, lastBin do
-            local sum, peak = 0, 0;
-            for _, addonName in ipairs(addonKeys) do
-                local sums, peaks = bins.sum[addonName], bins.peak[addonName];
-                sum = sum + (sums and sums[bin] or 0);
-                peak = peak + (peaks and peaks[bin] or 0);
-            end
-            if sum > 0 then
-                selectionSums[bin] = sum;
-                -- an estimated Addon Total peak is a lower bound, so it can't cap this upper bound
-                selectionPeaks[bin] = isTotalEstimated and peak or math_min(peak, totalPeaks[bin] or peak);
-            end
-        end
-        local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
-        local function isExact() return bins.selectionKey == selectionKey and not bins.selectionPending; end
-        if showsPeaks and not isExact() then
-            selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
-        end
-        if isExact() then
-            selectionPeaks = bins.peak[SELECTION_TOTAL_KEY] or {};
-            selectionNote = nil;
-        else
-            selectionPeaksAreEstimate = true;
+        selectionSums, selectionEstimatePeaks, selectionPeaks, selectionNote, selectionPeaksAreEstimate = self:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous);
+        if previous and previous.selectionPeaksAreEstimate ~= selectionPeaksAreEstimate then
+            previous = nil; -- the exact peaks came in, or a new selection is being added up
         end
     end
 
-    local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
-    local maxValue = 0;
     local isFramerateCoupled = NAP.db.graphFramerateMode ~= FRAMERATE_MODE_SEPARATE;
-    local maxFps = 0;
+    local series, maxValue, maxFps, binMax, binMaxFps = self:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous);
+
+    -- the frame budget, or the FPS target; the FPS target is always kept in view
+    local budgetValue, budgetTitle;
+    local fpsTarget = NAP:GetFpsTarget();
+    local showBudget = NAP.db.graphShowBudgetLine;
+    if typeInfo.isCpuTime then
+        budgetTitle = ('Frame budget (%d FPS)'):format(fpsTarget);
+        budgetValue = showBudget and NAP:GetFrameBudgetMs() or nil;
+    elseif graphType == GRAPH_TYPE_FPS then
+        budgetTitle = 'FPS target';
+        if showBudget then
+            budgetValue = fpsTarget;
+            maxValue = math_max(maxValue, budgetValue);
+        end
+    end
+
+    local yMax, yGrid = niceAxis(math_max(typeInfo.minYMax, maxValue * 1.1));
+    if graphType == GRAPH_TYPE_SHARE and yMax > 100 then
+        yMax, yGrid = 100, 20;
+    end
+    state.yMax, state.yGrid = yMax, yGrid;
+    local fpsStep; -- plain FPS: FPS per gridline, so the FPS scale shares the ms gridlines
+    if not isFramerateCoupled and tContains(keys, FRAME_TIME_SERIES_KEY) then
+        local gridCount = math_floor(yMax / yGrid + 0.5);
+        fpsStep = math_ceil(niceAxis(math_max(10, maxFps * 1.1) / gridCount)); -- whole FPS labels
+        series[#series].scale = yMax / (fpsStep * gridCount);
+    end
+
+    local timeText, xMin, xMax;
+    local binSeconds = bins.binSeconds;
+    local xOffset = isLive and -(lastBin + 1) * binSeconds or 0; -- the live graph ends at 0, at the end of the last bin
+    local xOfBin = function(bin) return (bin + 1) * binSeconds + xOffset; end;
+    if isLive then
+        xMin, xMax = -bins.numBins * binSeconds, 0;
+        timeText = function(bin) return ('%.1f seconds ago'):format(-xOffset - (bin + 0.5) * binSeconds); end;
+    else
+        xMin, xMax = 0, (lastBin + 1) * binSeconds;
+        timeText = function(bin)
+            return formatAxisTime(bin * binSeconds, true) .. ' - ' .. formatAxisTime((bin + 1) * binSeconds, true);
+        end;
+    end
+
+    local span = xMax - xMin;
+    local xGrid = X_GRID_STEPS[#X_GRID_STEPS];
+    for _, step in ipairs(X_GRID_STEPS) do
+        if span / step <= 6 then
+            xGrid = step;
+            break;
+        end
+    end
+    self:UpdateFpsLabels(tContains(keys, FRAME_TIME_SERIES_KEY), fpsStep);
+
+    --- @type NAP_LineGraphPath[]
+    local paths = {};
+    local budgetInView = budgetValue and budgetValue <= yMax;
+    if budgetInView then
+        t_insert(paths, { key = BUDGET_SERIES_KEY, color = BUDGET_COLOR, y = budgetValue });
+    end
+    if budgetValue and not budgetInView then
+        self.UnitLabel:SetText(('%s  |cff808080(%s: %.1f %s, above this graph)|r'):format(typeInfo.unit, budgetTitle, budgetValue, typeInfo.unit));
+    else
+        self.UnitLabel:SetText(typeInfo.unit);
+    end
+
+    -- peak lines sit below average lines through LineGraph's frame levels
+    for _, entry in ipairs(series) do
+        if entry.peakValues and entry.peakColor then
+            t_insert(paths, { key = entry.key, color = entry.peakColor, values = entry.peakValues, scale = entry.scale, isPeak = true });
+        end
+        t_insert(paths, { key = entry.key, color = entry.color, values = entry.values, scale = entry.scale });
+    end
+    self.Plot:Draw(paths, {
+        firstBin = firstBin,
+        lastBin = lastBin,
+        binSeconds = binSeconds,
+        xMin = xMin,
+        xMax = xMax,
+        xOffset = xOffset,
+        yMax = yMax,
+        xGrid = xGrid,
+        yGrid = yGrid,
+    }, previous ~= nil);
+
+    self:UpdateXLabels(xMin, xMax, xGrid, span >= 120);
+    self:HideMessage();
+    state.rendered = {
+        series = series,
+        bins = bins,
+        firstBin = firstBin,
+        lastBin = lastBin,
+        xOfBin = xOfBin,
+        xMin = xMin,
+        xMax = xMax,
+        timeText = timeText,
+        budgetText = budgetValue and ('%s: %.1f %s'):format(budgetTitle, budgetValue, typeInfo.unit) or nil,
+        totalSums = totalSums,
+        totalPeaks = totalPeaks,
+        note = isTotalEstimated and tContains(keys, TOTAL_KEY) and 'The excluded addons changed after this fight, so the peaks of the Addon Total are estimates.' or nil,
+        addonKeys = addonKeys,
+        layoutKey = layoutKey,
+        binMax = binMax,
+        binMaxFps = binMaxFps,
+        selectionSums = selectionSums,
+        selectionEstimatePeaks = selectionEstimatePeaks,
+        selectionPeaks = selectionPeaks,
+        selectionNote = selectionNote,
+        selectionPeaksAreEstimate = selectionPeaksAreEstimate,
+    };
+    self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, bins.titles));
+    self.Hover.hoveredBin = nil;
+end
+
+--- Forgets bins fromBin..toBin of a live redraw's kept tables, once they scrolled out
+--- @param fromBin number
+--- @param toBin number
+--- @param first table<number, number>
+--- @param second table<number, number>? # nil when there's only one
+function graphFrame:DropBins(fromBin, toBin, first, second)
+    for bin = fromBin, toBin do
+        first[bin] = nil;
+        if second then
+            second[bin] = nil;
+        end
+    end
+end
+
+--- The Selection Total: the shown addons added up; their peaks only add up to an upper bound, until they're added up frame by frame
+--- @param bins NAP_GraphBins
+--- @param firstBin number # the first bin in view; the one before it is added up too, for the line into the view
+--- @param lastBin number
+--- @param addonKeys string[] # the shown addons
+--- @param totalPeaks table<number, number> # the Addon Total
+--- @param isTotalEstimated boolean
+--- @param showsPeaks boolean # the graph shows peaks, which need the frame by frame sum
+--- @param isLive boolean
+--- @param previous NAP_GraphRendered? # the last redraw of the same live graph, whose sums only need the new bins
+--- @return table<number, number> sums
+--- @return table<number, number> estimatePeaks # the upper bound
+--- @return table<number, number> peaks # the exact peaks once they're added up, otherwise estimatePeaks
+--- @return string? note # why the peaks are an upper bound for now
+--- @return boolean peaksAreEstimate
+function graphFrame:GetSelectionTotal(bins, firstBin, lastBin, addonKeys, totalPeaks, isTotalEstimated, showsPeaks, isLive, previous)
+    local selectionSums = previous and previous.selectionSums or {};
+    local estimatePeaks = previous and previous.selectionEstimatePeaks or {};
+    local fromBin = previous and previous.lastBin + 1 or firstBin - 1;
+    if previous then
+        self:DropBins(previous.firstBin - 1, firstBin - 2, selectionSums, estimatePeaks);
+    end
+    for bin = fromBin, lastBin do
+        local sum, peak = 0, 0;
+        for _, addonName in ipairs(addonKeys) do
+            local sums, peaks = bins.sum[addonName], bins.peak[addonName];
+            sum = sum + (sums and sums[bin] or 0);
+            peak = peak + (peaks and peaks[bin] or 0);
+        end
+        if sum > 0 then
+            selectionSums[bin] = sum;
+            -- an estimated Addon Total peak is a lower bound, so it can't cap this upper bound
+            estimatePeaks[bin] = isTotalEstimated and peak or math_min(peak, totalPeaks[bin] or peak);
+        end
+    end
+    local selectionKey = NAP:GetGraphSelectionKey(addonKeys);
+    local function isExact() return bins.selectionKey == selectionKey and not bins.selectionPending; end
+    local selectionNote;
+    if showsPeaks and not isExact() then
+        selectionNote = self:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive);
+    end
+    if isExact() then
+        return selectionSums, estimatePeaks, bins.peak[SELECTION_TOTAL_KEY] or {}, nil, false;
+    end
+
+    return selectionSums, estimatePeaks, estimatePeaks, selectionNote, true;
+end
+
+--- The values of each line, bin by bin
+--- @param keys string[] # the lines
+--- @param colors table<string, number[]>
+--- @param bins NAP_GraphBins
+--- @param firstBin number # the first bin in view; the one before it gets values too, for the line into the view
+--- @param lastBin number
+--- @param totalSums table<number, number> # the Addon Total
+--- @param totalPeaks table<number, number>
+--- @param selectionSums table<number, number>? # the Selection Total
+--- @param selectionPeaks table<number, number>?
+--- @param previous NAP_GraphRendered? # the last redraw of the same live graph, whose values only need the new bins
+--- @return NAP_GraphSeries[] series
+--- @return number maxValue # the highest value on the Y axis
+--- @return number maxFps # the highest plain FPS, which has its own scale
+--- @return table<number, number> binMax # bin -> the highest value on the Y axis in it, kept for the next live redraw
+--- @return table<number, number> binMaxFps # bin -> the highest plain FPS in it
+function graphFrame:BuildSeries(keys, colors, bins, firstBin, lastBin, totalSums, totalPeaks, selectionSums, selectionPeaks, previous)
+    local graphType = NAP.db.graphType;
+    local isCombined = graphType == GRAPH_TYPE_COMBINED;
+    local frames, frameTime, intervals, maxInterval = bins.frames, bins.frameTime, bins.intervals, bins.maxInterval;
+    local isFramerateCoupled = NAP.db.graphFramerateMode ~= FRAMERATE_MODE_SEPARATE;
+    -- the highest value of each bin over every line: a live redraw only adds the new bins', rather than going over every line again
+    local binMax = previous and previous.binMax or {};
+    local binMaxFps = previous and previous.binMaxFps or {};
+    if previous then
+        self:DropBins(previous.firstBin, firstBin - 1, binMax, binMaxFps);
+    end
     local series = {};
-    for _, key in ipairs(keys) do
+    local previousSeries = {};
+    for _, entry in ipairs(previous and previous.series or {}) do
+        previousSeries[entry.key] = entry;
+    end
+    local fromBin = previous and previous.lastBin + 1 or firstBin - 1;
+    for keyIndex, key in ipairs(keys) do
         local sums, peaks;
         if SELECTION_TOTAL_KEY == key then
             sums, peaks = selectionSums, selectionPeaks;
@@ -1340,8 +1555,15 @@ function graphFrame:Redraw(force)
             sums, peaks = bins.sum[key] or {}, bins.peak[key] or {};
         end
         -- on the Average & Peak graph, values are the averages, and peakValues the peaks
-        local values, peakValues = {}, isCombined and {} or nil;
-        for bin = firstBin, lastBin do
+        local values, peakValues;
+        local entry = previousSeries[key];
+        if entry then
+            values, peakValues = entry.values, entry.peakValues;
+            self:DropBins(previous.firstBin - 1, firstBin - 2, values, peakValues);
+        else
+            values, peakValues = {}, isCombined and {} or nil;
+        end
+        for bin = fromBin, lastBin do
             local frameCount = frames[bin];
             local value, peakValue;
             if frameCount then
@@ -1376,17 +1598,19 @@ function graphFrame:Redraw(force)
             if peakValues then
                 peakValues[bin] = peakValue;
             end
-            local highest = math_max(value or 0, peakValue or 0);
-            if FRAME_TIME_SERIES_KEY == key and not isFramerateCoupled then
-                if highest > maxFps then
-                    maxFps = highest;
+            if bin >= firstBin then -- the bin before the view only starts the line into it; it doesn't size the axis
+                local highest = math_max(value or 0, peakValue or 0);
+                if FRAME_TIME_SERIES_KEY == key and not isFramerateCoupled then
+                    if highest > (binMaxFps[bin] or 0) then
+                        binMaxFps[bin] = highest;
+                    end
+                elseif highest > (binMax[bin] or 0) then
+                    binMax[bin] = highest;
                 end
-            elseif highest > maxValue then
-                maxValue = highest;
             end
         end
         local color = colors[key];
-        t_insert(series, {
+        series[keyIndex] = entry or {
             key = key,
             title = NAP:GetAddonTitle(key, bins.titles),
             color = color,
@@ -1394,137 +1618,21 @@ function graphFrame:Redraw(force)
             peakValues = peakValues,
             -- the style of the peak line, next to the average line of the same colour
             peakColor = peakValues and { color[1], color[2], color[3], (color[4] or 1) * PEAK_LINE_ALPHA } or nil,
-        });
+        };
     end
 
-    -- the frame budget, or the FPS target; the FPS target is always kept in view
-    local budgetValue, budgetTitle;
-    local fpsTarget = NAP:GetFpsTarget();
-    local showBudget = NAP.db.graphShowBudgetLine;
-    if typeInfo.isCpuTime then
-        budgetTitle = ('Frame budget (%d FPS)'):format(fpsTarget);
-        budgetValue = showBudget and NAP:GetFrameBudgetMs() or nil;
-    elseif graphType == GRAPH_TYPE_FPS then
-        budgetTitle = 'FPS target';
-        if showBudget then
-            budgetValue = fpsTarget;
-            maxValue = math_max(maxValue, budgetValue);
+    local maxValue, maxFps = 0, 0;
+    for bin = firstBin, lastBin do
+        local highest, highestFps = binMax[bin], binMaxFps[bin];
+        if highest and highest > maxValue then
+            maxValue = highest;
+        end
+        if highestFps and highestFps > maxFps then
+            maxFps = highestFps;
         end
     end
 
-    local newYMax, yGrid = niceAxis(math_max(typeInfo.minYMax, maxValue * 1.1));
-    if graphType == GRAPH_TYPE_SHARE and newYMax > 100 then
-        newYMax, yGrid = 100, 20;
-    end
-    if not state.yMax or state.yType ~= graphType or newYMax > state.yMax or newYMax < state.yMax / 2 then
-        state.yMax, state.yGrid, state.yType = newYMax, yGrid, graphType;
-    end
-    local fpsStep; -- plain FPS: FPS per gridline, so the FPS scale shares the ms gridlines
-    if not isFramerateCoupled and tContains(keys, FRAME_TIME_SERIES_KEY) then
-        local gridCount = math_floor(state.yMax / state.yGrid + 0.5);
-        fpsStep = niceAxis(math_max(10, maxFps * 1.1) / gridCount);
-        series[#series].scale = state.yMax / (fpsStep * gridCount);
-    end
-
-    local xOfBin, timeText, xMin, xMax;
-    local binSeconds = bins.binSeconds;
-    if isLive then
-        local lastBinEnd = (lastBin + 1) * binSeconds;
-        xOfBin = function(bin) return (bin + 1) * binSeconds - lastBinEnd; end;
-        xMin, xMax = -bins.numBins * binSeconds, 0;
-        timeText = function(bin) return ('%.1f seconds ago'):format(lastBinEnd - (bin + 0.5) * binSeconds); end;
-    else
-        xOfBin = function(bin) return (bin + 1) * binSeconds; end;
-        xMin, xMax = 0, (lastBin + 1) * binSeconds;
-        timeText = function(bin)
-            return formatAxisTime(bin * binSeconds, true) .. ' - ' .. formatAxisTime((bin + 1) * binSeconds, true);
-        end;
-    end
-
-    local plotFrame = self.Plot;
-    plotFrame:ResetData();
-    plotFrame:SetXAxis(xMin, xMax);
-    plotFrame:SetYAxis(0, state.yMax);
-    local span = xMax - xMin;
-    local xGrid = X_GRID_STEPS[#X_GRID_STEPS];
-    for _, step in ipairs(X_GRID_STEPS) do
-        if span / step <= 6 then
-            xGrid = step;
-            break;
-        end
-    end
-    plotFrame:SetGridSpacing(xGrid, state.yGrid);
-    self:UpdateFpsLabels(tContains(keys, FRAME_TIME_SERIES_KEY), fpsStep);
-
-    -- LibGraph doesn't clip, so a budget line above the Y axis is left out
-    local lines, drawnKeys = {}, {};
-    local budgetInView = budgetValue and budgetValue <= state.yMax;
-    if budgetInView then
-        t_insert(lines, { key = BUDGET_SERIES_KEY, color = BUDGET_COLOR, points = { { xMin, budgetValue }, { xMax, budgetValue } } });
-        drawnKeys[BUDGET_SERIES_KEY] = true;
-    end
-    if budgetValue and not budgetInView then
-        self.UnitLabel:SetText(('%s  |cff808080(%s: %.1f %s, above this graph)|r'):format(typeInfo.unit, budgetTitle, budgetValue, typeInfo.unit));
-    else
-        self.UnitLabel:SetText(typeInfo.unit);
-    end
-
-    -- LibGraph connects every point, so each run is its own series; a lone point becomes a short dash
-    local dashHalfWidth = math_max(binSeconds / 2, span / math_max(1, plotFrame:GetWidth()) * 3); -- at least 3 px on each side
-    -- slow frames leave empty bins between their neighbours; only longer gaps (loading screens, logging off) break a line
-    local maxGapBins = math_max(1, math_floor(5 / binSeconds));
-    for index = #series, 1, -1 do
-        local entry = series[index];
-        -- the peak line first, so the average line is drawn over it
-        for _, values in ipairs(entry.peakValues and { entry.peakValues, entry.values } or { entry.values }) do
-            local color = values == entry.peakValues and entry.peakColor or entry.color;
-            local points, lastValueBin;
-            for bin = firstBin, lastBin + 1 do
-                local value = bin <= lastBin and values[bin] or nil;
-                if points and (not value and bin - lastValueBin > maxGapBins or bin > lastBin) then
-                    if not points[2] then
-                        local x, y = points[1][1], points[1][2];
-                        points = { { math_max(xMin, x - dashHalfWidth), y }, { math_min(xMax, x + dashHalfWidth), y } };
-                    end
-                    t_insert(lines, { key = entry.key, color = color, points = points });
-                    drawnKeys[entry.key] = true;
-                    points = nil;
-                end
-                if value then
-                    points = points or {};
-                    t_insert(points, { xOfBin(bin), math_min(value * (entry.scale or 1), state.yMax) });
-                    lastValueBin = bin;
-                end
-            end
-        end
-    end
-
-    self:UpdateXLabels(xMin, xMax, xGrid, span >= 120);
-    self:HideMessage();
-    state.rendered = {
-        series = series,
-        bins = bins,
-        firstBin = firstBin,
-        lastBin = lastBin,
-        xOfBin = xOfBin,
-        xMin = xMin,
-        xMax = xMax,
-        timeText = timeText,
-        budgetText = budgetValue and ('%s: %.1f %s'):format(budgetTitle, budgetValue, typeInfo.unit) or nil,
-        totalSums = totalSums,
-        totalPeaks = totalPeaks,
-        note = isTotalEstimated and tContains(keys, TOTAL_KEY) and 'The excluded addons changed after this fight, so the peaks of the Addon Total are estimates.' or nil,
-        lines = lines,
-        drawnKeys = drawnKeys,
-        addonKeys = addonKeys,
-        selectionSums = selectionSums,
-        selectionPeaks = selectionPeaks,
-        selectionNote = selectionNote,
-        selectionPeaksAreEstimate = selectionPeaksAreEstimate,
-    };
-    self:UpdateLegend(self:GetLegendEntries(series, addonKeys, usage, budgetTitle, selectionNote, hasSelectionTotal, bins.titles));
-    self:DrawLines();
-    self.Hover.hoveredBin = nil;
+    return series, maxValue, maxFps, binMax, binMaxFps;
 end
 
 --- Starts adding up the shown addons frame by frame, for exact Selection Total peaks, if their frames are still in memory.
@@ -1539,7 +1647,7 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
         if not state.liveSelection or NAP:GetGraphSelectionKey(state.liveSelection) ~= selectionKey then
             state.liveSelection = CopyTable(addonKeys, true);
             state.isSelectionRebuild = true;
-            RunNextFrame(function() self:Redraw(true); end); -- also while paused
+            self:DeferRedraw(); -- after this redraw, on the next frame; also while paused
         end
 
         return SELECTION_PENDING_NOTE;
@@ -1548,7 +1656,7 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     if snapshot and bins.selectionKey ~= selectionKey and not bins.selectionUnavailable then
         local started = NAP:BuildGraphSelection(snapshot, bins, CopyTable(addonKeys, true), function()
             if state.rendered and state.rendered.bins == bins then
-                self:Redraw(true);
+                self:DeferRedraw();
             end
         end);
         if not started then
@@ -1557,33 +1665,6 @@ function graphFrame:RequestSelectionTotal(bins, addonKeys, selectionKey, isLive)
     end
 
     return bins.selectionUnavailable and SELECTION_ESTIMATE_NOTE or SELECTION_PENDING_NOTE;
-end
-
---- Draws the lines of the last redraw; while a legend entry is hovered, its line is drawn last and the others are dimmed.
-function graphFrame:DrawLines()
-    local rendered = state.rendered;
-    if not rendered then return; end
-    local plotFrame = self.Plot;
-    plotFrame:ResetData();
-    local highlightKey = state.highlightKey;
-    if highlightKey and not rendered.drawnKeys[highlightKey] then
-        highlightKey = nil;
-    end
-    for _, line in ipairs(rendered.lines) do
-        if not highlightKey then
-            plotFrame:AddDataSeries(line.points, line.color);
-        elseif line.key ~= highlightKey then
-            local color = line.color;
-            plotFrame:AddDataSeries(line.points, { color[1], color[2], color[3], (color[4] or 1) * DIMMED_ALPHA });
-        end
-    end
-    if highlightKey then
-        for _, line in ipairs(rendered.lines) do
-            if line.key == highlightKey then
-                plotFrame:AddDataSeries(line.points, line.color);
-            end
-        end
-    end
 end
 
 --- Every line that can be shown: the totals, the framerate and the budget line, then the shown addons, then every other addon with data.
@@ -1709,13 +1790,24 @@ function graphFrame:UpdateLegend(entries)
     state.legendOrder = order;
 
     -- rebuilding the list is costly with many addons, and most redraws don't change it
-    local parts = {};
-    for _, entry in ipairs(entries) do
-        t_insert(parts, ('%s%s%s%s'):format(entry.key, tostring(entry.isShown), tostring(entry.color), entry.warning or ''));
+    local built = state.legendBuiltEntries;
+    local isSame = built ~= nil and #built == #entries;
+    if isSame then
+        for index, entry in ipairs(entries) do
+            local builtEntry = built[index];
+            if
+                entry.key ~= builtEntry.key
+                or entry.isShown ~= builtEntry.isShown
+                or entry.color ~= builtEntry.color
+                or entry.warning ~= builtEntry.warning
+            then
+                isSame = false;
+                break;
+            end
+        end
     end
-    local signature = table.concat(parts, '');
-    if signature == state.legendSignature then return; end
-    state.legendSignature = signature;
+    if isSame then return; end
+    state.legendBuiltEntries = entries;
 
     local scrollBox = self.Legend.ScrollBox;
     scrollBox:SetDataProvider(CreateDataProvider(entries), ScrollBoxConstants.RetainScrollPosition);
@@ -1763,8 +1855,7 @@ end
 --- @param button Button
 function graphFrame:OnLegendEntryEnter(button)
     local entry = button.entry;
-    state.highlightKey = entry.key;
-    self:DrawLines();
+    self.Plot:SetHighlight(entry.key);
 
     GameTooltip:SetOwner(button, 'ANCHOR_LEFT');
     GameTooltip:AddLine(entry.title);
@@ -1790,8 +1881,7 @@ function graphFrame:OnLegendEntryEnter(button)
 end
 
 function graphFrame:OnLegendEntryLeave()
-    state.highlightKey = nil;
-    self:DrawLines();
+    self.Plot:SetHighlight(nil);
     GameTooltip:Hide();
 end
 
@@ -1838,7 +1928,7 @@ function graphFrame:ToggleLine(key)
         db.graphAddons[key] = not db.graphAddons[key] or nil;
         state.lastAutoRank = 0;
     end
-    self:Redraw(true);
+    self:DeferRedraw();
 end
 
 --- @param key string
@@ -1855,7 +1945,7 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
     if FRAME_TIME_SERIES_KEY == key then
         rootDescription:CreateButton('Hide Framerate', function()
             hideFramerate();
-            self:Redraw(true);
+            self:DeferRedraw();
         end);
 
         return;
@@ -1863,7 +1953,7 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
     if BUDGET_SERIES_KEY == key then
         rootDescription:CreateButton('Hide Budget Line', function()
             NAP.db.graphShowBudgetLine = false;
-            self:Redraw(true);
+            self:DeferRedraw();
         end);
         NAP:CreateFrameBudgetMenu(rootDescription);
 
@@ -1872,7 +1962,7 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
     if TOTAL_KEY == key then
         rootDescription:CreateButton('Hide Addon Total', function()
             NAP.db.graphShowTotal = false;
-            self:Redraw(true);
+            self:DeferRedraw();
         end);
 
         return;
@@ -1880,7 +1970,7 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
     if SELECTION_TOTAL_KEY == key then
         rootDescription:CreateButton('Hide Selection Total', function()
             NAP.db.graphShowSelectionTotal = false;
-            self:Redraw(true);
+            self:DeferRedraw();
         end);
 
         return;
@@ -1890,7 +1980,7 @@ function graphFrame:CreateLegendMenu(rootDescription, key, title)
     local pin = rootDescription:CreateButton(isPinned and 'Unpin' or 'Pin', function()
         NAP.db.graphAddons[key] = not isPinned or nil;
         state.lastAutoRank = 0;
-        self:Redraw(true);
+        self:DeferRedraw();
     end);
     if isPinned then
         pin:SetTitleAndTextTooltip('Unpin', 'Show this addon only while it\'s in the top 5, or when All Addons is checked.');
@@ -1919,7 +2009,7 @@ function graphFrame:ShowMessage(text, showActiveModeButton)
     state.rendered = nil;
     self.UnitLabel:SetText('');
     state.lastRenderedBin = nil;
-    self.Plot:ResetData();
+    self.Plot:Clear();
     self.Plot:Hide();
     self.xLabelPool:ReleaseAll();
     self.fpsLabelPool:ReleaseAll();
@@ -1938,13 +2028,13 @@ end
 
 function graphFrame:OnFpsTargetChanged()
     self.FpsTargetSlider:SetValue(NAP:GetFpsTarget());
-    self:Redraw(true); -- only the budget line changes
+    self:DeferRedraw(); -- only the budget line changes
 end
 
 --- @param snapshot NAP_Snapshot|NAP_PartialSnapshot
 function graphFrame:OnSnapshotGraphReady(snapshot)
     if state.range.snapshot == snapshot then
-        self:Redraw(true);
+        self:DeferRedraw();
     elseif state.rangeGroup ~= RANGE_GROUP_TIME then
         self:ApplyRange(); -- "Last Encounter" or "Last Combat" may move on to it
     end
@@ -1952,14 +2042,16 @@ end
 
 function graphFrame:OnUpdate()
     local now = GetTime();
-    if state.resizedAt and now - state.resizedAt >= RESIZE_REDRAW_DELAY then
+    if state.lastRedraw == now then return; end -- at most once per frame; what's asked for since waits for the next one
+    local isResized = state.resizedAt and (now - state.resizedAt >= RESIZE_REDRAW_DELAY);
+    if isResized then
         state.resizedAt = nil;
+    end
+    if isResized or state.isGraphDirty or (state.isCatchingUp and state.range.type == RANGE_TYPE_TIME) then
         self:Redraw(true);
     elseif state.isLegendHeld and not self.Legend:IsMouseOver() then
         self:UpdateLegend(state.legendEntries); -- sorted again, now the cursor left
-    elseif state.isCatchingUp and state.range.type == RANGE_TYPE_TIME then
-        self:Redraw(true);
-    elseif state.range.type == RANGE_TYPE_TIME and not NAP.frozenAt and not state.pausedAt and now - state.lastRedraw >= MIN_REDRAW_INTERVAL then
+    elseif state.range.type == RANGE_TYPE_TIME and not NAP.frozenAt and not state.pausedAt and (now - state.lastRedraw >= MIN_REDRAW_INTERVAL) then
         self:Redraw(false);
     end
 end

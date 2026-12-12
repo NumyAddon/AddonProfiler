@@ -33,5 +33,6 @@ DelayedQueue.lua
 Data.lua
 FrameBudget.lua
 ProfilerFrame.lua
+LineGraph.lua
 Graph.lua
 AddonProfiler.lua

@@ -1119,13 +1119,15 @@ end
 -- GRAPH DATA --
 ----------------
 
-local MAX_POINTS = 300; -- each line segment is a texture, and LibGraph redraws all of them at once
+local MAX_POINTS = 300;
 local MIN_BIN_SECONDS = 0.25; -- shorter bins hold too few frames, and stay empty at low FPS
 local SNAPSHOT_GRAPH_FORMAT = 3; -- version of the saved snapshot graphs
 local MAX_TICKS_PER_UPDATE = 2500; -- a 10 minute rebuild is ~36k frames x every addon; spread it over frames
 local MAX_FRAME_GAP = 5; -- seconds; longer gaps between frames are loading screens or disabled logging
 local REAL_TOTAL_KEY = '\00realtotal\00'; -- the total including the excluded addons, so it can be recomputed for other exclusions
 local SELECTION_TOTAL_KEY = '\00selection\00'; -- the shown addons added up frame by frame, for exact peaks
+--- @type table<string, true> # the graph bins' keys that aren't an addon
+local NON_ADDON_KEYS = { [TOTAL_ADDON_METRICS_KEY] = true, [REAL_TOTAL_KEY] = true, [SELECTION_TOTAL_KEY] = true };
 NAP.GRAPH_SELECTION_TOTAL_KEY = SELECTION_TOTAL_KEY;
 NAP.GRAPH_FPS_KEY = '\00fps\00';
 NAP.GRAPH_FRAME_TIME_KEY = '\00frametime\00'; -- the framerate on the CPU time graphs, as ms per frame or as plain FPS
@@ -1320,7 +1322,7 @@ end
 --- @param skipFrameCount boolean? # the frames were already counted
 --- @return fun(stopAt: number): boolean step # true once every frame is added
 local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, skipFrameCount)
-    local rangeIndex, nextTick, binSeconds = 1, nil, nil;
+    local rangeIndex, binSeconds = 1, nil;
 
     return function(stopAt)
         if not binSeconds then
@@ -1338,7 +1340,6 @@ local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, ski
             binSeconds = bins.binSeconds;
             for index = rangeIndex, #tickRanges do
                 local tickRange = tickRanges[index];
-                tickRange.series = nil; -- its bins were replaced
                 for tickIndex, bin in pairs(tickRange.tickBins) do
                     bin = math_floor(bin / factor);
                     tickRange.tickBins[tickIndex] = lastBin and bin > lastBin and lastBin or bin;
@@ -1348,18 +1349,12 @@ local function newAddTicksStep(bins, tickRanges, onlyAddons, excludedAddons, ski
         repeat
             local tickRange = tickRanges[rangeIndex];
             if not tickRange then return true; end
-            local fromTick = nextTick or tickRange.firstTick;
-            local toTick = fromTick and tickRange.lastTick;
-            if toTick then
-                tickRange.series = tickRange.series or getTickSeries(bins, tickRange.bucket, onlyAddons, excludedAddons);
-                addAddonTicksToBins(tickRange.series, tickRange.tickBins, fromTick, toTick);
+            if tickRange.firstTick then
+                local series = getTickSeries(bins, tickRange.bucket, onlyAddons, excludedAddons);
+                addAddonTicksToBins(series, tickRange.tickBins, tickRange.firstTick, tickRange.lastTick);
             end
-            if not toTick or toTick >= tickRange.lastTick then
-                tickRange.tickBins, tickRange.series = nil, nil;
-                rangeIndex, nextTick = rangeIndex + 1, nil;
-            else
-                nextTick = toTick + 1;
-            end
+            tickRange.tickBins = nil;
+            rangeIndex = rangeIndex + 1;
         until debugprofilestop() > stopAt;
 
         return false;
@@ -1903,16 +1898,51 @@ function NAP:UpdateGraphLiveBins(live, buckets, timeRange, now, selection)
         end
     end
 
+    -- the addons' CPU time over the completed bins in view, as GetGraphAddonUsage adds it up; only the bins that came into view or left it are added or taken off, before those are dropped
+    local viewLast = math_floor((now - live.origin) / live.binSeconds) - 1;
+    local viewFirst = viewLast - live.numBins + 1;
+    if not isComplete then
+        live.usage = nil; -- the bins in view still get frames
+    else
+        local usage, binCounts, fromBin, toBin = live.usage, live.usageBinCounts, live.usageFirstBin, live.usageLastBin;
+        if not usage or not binCounts or viewFirst < fromBin or viewLast < toBin then
+            usage, binCounts, fromBin, toBin = {}, {}, viewFirst, viewFirst - 1;
+        end
+        for addonName, sums in pairs(live.sum) do
+            if not NON_ADDON_KEYS[addonName] then
+                local addonUsage, binCount = usage[addonName] or 0, binCounts[addonName] or 0;
+                for bin = fromBin, math_min(toBin, viewFirst - 1) do
+                    local sum = sums[bin];
+                    if sum and sum > 0 then
+                        addonUsage, binCount = addonUsage - sum, binCount - 1;
+                    end
+                end
+                for bin = math_max(toBin + 1, viewFirst), viewLast do
+                    local sum = sums[bin];
+                    if sum and sum > 0 then
+                        addonUsage, binCount = addonUsage + sum, binCount + 1;
+                    end
+                end
+                if binCount > 0 then
+                    usage[addonName], binCounts[addonName] = addonUsage, binCount;
+                else
+                    usage[addonName], binCounts[addonName] = nil, nil;
+                end
+            end
+        end
+        live.usage, live.usageBinCounts, live.usageFirstBin, live.usageLastBin = usage, binCounts, viewFirst, viewLast;
+    end
+
     -- drop bins that scrolled out of view
-    local firstBin = math_floor(now / live.binSeconds) - live.numBins - 1;
-    local pruneFrom = live.prunedUntil or (firstBin - live.numBins);
-    for bin = pruneFrom, firstBin - 1 do
+    local keepFrom = viewFirst - 1;
+    local pruneFrom = live.prunedUntil or (keepFrom - live.numBins);
+    for bin = pruneFrom, keepFrom - 1 do
         live.frames[bin], live.frameTime[bin], live.intervals[bin], live.maxInterval[bin] = nil, nil, nil, nil;
         for addonName, sums in pairs(live.sum) do
             sums[bin], live.peak[addonName][bin] = nil, nil;
         end
     end
-    live.prunedUntil = firstBin;
+    live.prunedUntil = keepFrom;
 
     --- @cast live NAP_GraphBins
     return live, isComplete;
@@ -1925,8 +1955,17 @@ end
 function NAP:GetGraphAddonUsage(bins, firstBin, lastBin)
     local usage = {};
     if not bins then return usage; end
+    if bins.usage and bins.usageFirstBin == firstBin and bins.usageLastBin == lastBin then -- the live bins keep it up to date
+        for addonName, addonUsage in pairs(bins.usage) do
+            if not self.db.excludedAddons[addonName] then
+                usage[addonName] = addonUsage;
+            end
+        end
+
+        return usage;
+    end
     for addonName, sums in pairs(bins.sum) do
-        if TOTAL_ADDON_METRICS_KEY ~= addonName and SELECTION_TOTAL_KEY ~= addonName and REAL_TOTAL_KEY ~= addonName and not self.db.excludedAddons[addonName] then
+        if not NON_ADDON_KEYS[addonName] and not self.db.excludedAddons[addonName] then
             local addonUsage = 0;
             for bin = firstBin, lastBin do
                 addonUsage = addonUsage + (sums[bin] or 0);
@@ -2035,7 +2074,7 @@ function NAP:GetGraphAddonTotal(bins, firstBin, lastBin)
             local sum, peak = realSum, realPeaks[bin] or peaks[bin] or 0;
             local highestAddonPeak = 0;
             for addonName, addonSums in pairs(bins.sum) do
-                if TOTAL_ADDON_METRICS_KEY ~= addonName and REAL_TOTAL_KEY ~= addonName and SELECTION_TOTAL_KEY ~= addonName then
+                if not NON_ADDON_KEYS[addonName] then
                     local addonPeak = bins.peak[addonName][bin] or 0;
                     if excludedAddons[addonName] then
                         sum = sum - (addonSums[bin] or 0);

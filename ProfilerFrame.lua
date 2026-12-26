@@ -1679,6 +1679,8 @@ function pinContainer:OnUpdate(elapsed)
 end
 
 function pinContainer:DoUpdate()
+    self.elapsed = 0;
+
     self.Header:UpdateColumns();
     for columnText in self.Header.columnPool:EnumerateActive() do
         local column = columnText.column
@@ -1719,8 +1721,6 @@ function pinContainer:DoUpdate()
         end
     end
     self:UpdateClampInsets();
-
-    self.elapsed = 0;
 end
 
 function pinContainer:OnEvent(event, ...)

@@ -150,29 +150,24 @@ function NAP:Init()
     RunNextFrame(checkProfilingEnabled);
 end
 
---- @param button "left"|"middle"|"right"
+--- @param button "left"|"middle"|"right"|"scroll"
 --- @param size number? # target height
 --- @return string
 function NAP:MakeMouseClickMarkup(button, size)
     local file = [[Interface\Addons\!!AddonProfiler\media\mouse-buttons]];
-    size = size or 18;
-    local buttonIndex;
-    if button == 'left' then buttonIndex = 1;
-    elseif button == 'middle' then buttonIndex = 2;
-    elseif button == 'right' then buttonIndex = 3;
-    else error('Incorrect button passed')
-    end
+    local fileWidth, fileHeight = 98, 28;
+    local segments = {
+        left = { offset = 0, width = 22 },
+        middle = { offset = 22, width = 22 },
+        right = { offset = 44, width = 22 },
+        scroll = { offset = 66, width = 32 }, -- includes arrows on the side
+    };
 
-    local segWidth = 22;
-    local fileHeight, fileWidth = 28, segWidth * 3;
-    local height = size;
-    local width = (segWidth / fileHeight) * size;
-    local top, bottom = 0, fileHeight
-    local left = segWidth * (buttonIndex - 1);
-    local right = segWidth * buttonIndex;
-    local xOffset, yOffset = 0, 0;
+    local segment = assert(segments[button], 'Incorrect button passed');
+    local height, top, bottom = size or 18, 0, 1;
+    local width = (segment.width / fileHeight) * height;
 
-    return ("|T%s:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d|t"):format(file, height, width, xOffset, yOffset, fileWidth, fileHeight, left, right, top, bottom);
+    return CreateTextureMarkup(file, fileWidth, fileHeight, width, height, segment.offset / fileWidth, (segment.offset + segment.width) / fileWidth, top, bottom);
 end
 
 --- @param addonName string # an addon, or the key of a total or of the graph's framerate line
